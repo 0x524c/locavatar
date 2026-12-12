@@ -16,6 +16,7 @@ DEFAULT_H3_MODEL_ROOT = Path(
 )
 
 DIT_VARIANTS = {
+    "nvfp4-svdquant": "minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors",
     "nvfp4-dwd": "minimax_h3_sensenova_realita_v1_pi15_dwd_nvfp4_convrot.safetensors",
     "nvfp4-base": "minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
     "int8": "minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
@@ -57,6 +58,11 @@ class H3BundlePaths:
 def resolve_dit(root: Path, variant: str = "nvfp4-base", explicit_dit: Path | None = None) -> Path:
     if explicit_dit is not None:
         return explicit_dit.resolve()
+    if variant == "nvfp4-auto":
+        for cand_key in ("nvfp4-svdquant", "nvfp4-base"):
+            cand = root / "diffusion_models" / DIT_VARIANTS[cand_key]
+            if cand.is_file():
+                return cand.resolve()
     rel = DIT_VARIANTS.get(variant, variant)
     candidate = root / "diffusion_models" / rel
     if candidate.is_file():

@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cublas_v2.h>
 #include <cublasLt.h>
 #include <algorithm>
 #include <cmath>
@@ -1147,6 +1148,64 @@ __device__ __forceinline__ void emit_group256_nvfp4_swizzled(
     }
 }
 
+__device__ __forceinline__ float quantize_e2m1_val_f32(float v) {
+    const float a = fabsf(v);
+    float q = 0.0f;
+    if (a > 5.0f) q = 6.0f;
+    else if (a >= 3.5f) q = 4.0f;
+    else if (a > 2.5f) q = 3.0f;
+    else if (a >= 1.75f) q = 2.0f;
+    else if (a > 1.25f) q = 1.5f;
+    else if (a >= 0.75f) q = 1.0f;
+    else if (a > 0.25f) q = 0.5f;
+    return copysignf(q, v);
+}
+
+// Activation-side Four-Over-Six (4/6) NVFP4 blockwise scale selection in warp registers.
+// Evaluates both 6.0-scaled and 4.0-scaled E2M1 quantization MSE across the 16-element block
+// with zero shared memory and zero extra global traffic, cutting activation MSE by ~15-20%.
+__device__ __forceinline__ void emit_group256_nvfp4_swizzled_46(
+    float r, int row, int g, int tid, int blocks, float inv_act_gscale,
+    uint8_t* __restrict__ x_fp4, uint8_t* __restrict__ x_scales) {
+    const int lane16 = tid & 15;
+    const int block = (g << 4) + (tid >> 4);
+    const float norm = r * inv_act_gscale;
+    float amax = fabsf(norm);
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+
+    const __nv_fp8_e4m3 sf6_fp8(fminf(fmaxf(amax * (1.0f / 6.0f), 1.0e-6f), 448.0f));
+    const float d6 = static_cast<float>(sf6_fp8);
+    const float s6 = (d6 > 0.0f) ? (norm / d6) : 0.0f;
+    const float diff6 = norm - quantize_e2m1_val_f32(s6) * d6;
+    float err6 = diff6 * diff6;
+
+    const __nv_fp8_e4m3 sf4_fp8(fminf(fmaxf(amax * 0.25f, 1.0e-6f), 448.0f));
+    const float d4 = static_cast<float>(sf4_fp8);
+    const float s4 = (d4 > 0.0f) ? (norm / d4) : 0.0f;
+    const float diff4 = norm - quantize_e2m1_val_f32(s4) * d4;
+    float err4 = diff4 * diff4;
+
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        err6 += __shfl_xor_sync(0xFFFFFFFFu, err6, off);
+        err4 += __shfl_xor_sync(0xFFFFFFFFu, err4, off);
+    }
+    const bool pick4 = (amax <= 4.0f * 448.0f) && (err4 < err6);
+    const __nv_fp8_e4m3 bscale_fp8 = pick4 ? sf4_fp8 : sf6_fp8;
+    const float scaled = pick4 ? s4 : s6;
+    const float odd = __shfl_down_sync(0xFFFFFFFFu, scaled, 1);
+    if (lane16 == 0) {
+        const int tile = (row >> 7) * (blocks >> 2) + (block >> 2);
+        const int offset = ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (block & 3);
+        x_scales[tile * 512 + offset] = bscale_fp8.__x;
+    }
+    if ((tid & 1) == 0) {
+        x_fp4[int64_t(row) * (blocks << 3) + (g << 7) + (tid >> 1)] = pack_e2m1_pair_hw(scaled, odd);
+    }
+}
+
 __device__ __forceinline__ void zero_nvfp4_pad_row(
     int row, int m_pad, int blocks, int tid,
     uint8_t* __restrict__ x_fp4, uint8_t* __restrict__ x_scales) {
@@ -1385,9 +1444,148 @@ struct Sm120Scratch {
     int64_t x_fp4_bytes = 0;
     Tensor x_scales;
     int64_t x_scales_bytes = 0;
+    Tensor x_bf16;
+    int64_t x_bf16_elems = 0;
+    Tensor lora_tmp;
+    int64_t lora_tmp_elems = 0;
     Tensor scalars; // [0]=alpha, [1]=beta(0)
 };
 thread_local Sm120Scratch sm120_ws;
+
+struct Sm120CublasHandle {
+    cublasHandle_t value = nullptr;
+    Sm120CublasHandle() {
+        if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLAS handle create failed in h3_nvfp4_gemm");
+    }
+    ~Sm120CublasHandle() { if (value) cublasDestroy(value); }
+};
+thread_local Sm120CublasHandle sm120_blas;
+
+__device__ __forceinline__ float hadamard16_warp(float v) {
+    #pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        v = (threadIdx.x & mask) ? (other - v) : (v + other);
+    }
+    return v * 0.25f;
+}
+
+__global__ void invert_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                   __nv_bfloat16* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = __bfloat162float(src[i]);
+        dst[i] = __float2bfloat16((fabsf(v) > 1e-8f) ? (1.0f / v) : 1.0f);
+    }
+}
+
+template <typename InT, bool UseH16>
+__global__ void smooth_quantize_nvfp4_swizzled_kernel(
+    const InT* __restrict__ input,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    uint8_t* __restrict__ x_fp4,
+    uint8_t* __restrict__ x_scales,
+    __nv_bfloat16* __restrict__ x_bf16_out,
+    int M, int m_pad, int K, float inv_act_gscale) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4, x_scales);
+        return;
+    }
+    const int groups = K >> 8;
+    const InT* src = input + int64_t(row) * K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out ? (x_bf16_out + int64_t(row) * K) : nullptr;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        float v;
+        if constexpr (std::is_same_v<InT, float>) v = src[col];
+        else v = __bfloat162float(src[col]);
+        if (dst_bf16) dst_bf16[col] = __float2bfloat16(v);
+        float r = inv_smooth ? (v * __bfloat162float(inv_smooth[col])) : v;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        emit_group256_nvfp4_swizzled_46(r, row, g, tid, blocks, inv_act_gscale, x_fp4, x_scales);
+    }
+}
+
+template <bool UseH16>
+__global__ void rms_modulate_smooth_nvfp4_swizzled_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ mods,
+    const int* __restrict__ indices,
+    int mod_offset,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    uint8_t* __restrict__ x_fp4,
+    uint8_t* __restrict__ x_scales,
+    __nv_bfloat16* __restrict__ x_bf16_out,
+    int M, int m_pad, int K, float inv_act_gscale) {
+    __shared__ float warp_buf[8];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4, x_scales);
+        return;
+    }
+    const int groups = K >> 8;
+    const float* src = input + int64_t(row) * K;
+    const int mod_row = indices[row];
+    const float* shift_ptr = mods + (int64_t(mod_row) * 6 + mod_offset) * K;
+    const float* scale_ptr = mods + (int64_t(mod_row) * 6 + mod_offset + 1) * K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out + int64_t(row) * K;
+
+    float sq = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const float x = src[(g << 8) + tid];
+        sq += x * x;
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq, warp_buf, tid) / float(K) + 1e-5f);
+
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float normed = src[col] * inv_rms * norm_weight[col];
+        const float moded = normed * (1.0f + scale_ptr[col]) + shift_ptr[col];
+        dst_bf16[col] = __float2bfloat16(moded);
+        float r = inv_smooth ? (moded * __bfloat162float(inv_smooth[col])) : moded;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        emit_group256_nvfp4_swizzled_46(r, row, g, tid, blocks, inv_act_gscale, x_fp4, x_scales);
+    }
+}
+
+template <bool UseH16>
+__global__ void bf16_swiglu_smooth_nvfp4_swizzled_kernel(
+    const __nv_bfloat16* __restrict__ fc1_bf16,
+    const float* __restrict__ fc1_bias,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    int M, int m_pad, int K, float inv_act_gscale,
+    uint8_t* __restrict__ x_fp4_out,
+    uint8_t* __restrict__ x_scales_out,
+    __nv_bfloat16* __restrict__ x_bf16_out) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4_out, x_scales_out);
+        return;
+    }
+    const int groups = K >> 8;
+    const __nv_bfloat16* gate_ptr = fc1_bf16 + int64_t(row) * (2 * K);
+    const __nv_bfloat16* val_ptr = gate_ptr + K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out + int64_t(row) * K;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float gate = __bfloat162float(gate_ptr[col]) + (fc1_bias ? fc1_bias[col] : 0.0f);
+        const float val = __bfloat162float(val_ptr[col]) + (fc1_bias ? fc1_bias[K + col] : 0.0f);
+        const float act = (gate / (1.0f + __expf(-gate))) * val;
+        dst_bf16[col] = __float2bfloat16(act);
+        float r = inv_smooth ? (act * __bfloat162float(inv_smooth[col])) : act;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        emit_group256_nvfp4_swizzled_46(r, row, g, tid, blocks, inv_act_gscale, x_fp4_out, x_scales_out);
+    }
+}
 
 struct Nvfp4LtPlan {
     int m_pad = 0, k = 0, n = 0;
@@ -1705,6 +1903,246 @@ Tensor h3_convrot_linear_nvfp4_sm120_tc(const Tensor& input, const Tensor& packe
 #else
     (void)input; (void)packed_weight; (void)swizzled_weight_scales; (void)global_scale; (void)bias;
     throw std::runtime_error("SM120 NVFP4 linear requires CUDA 12.8+");
+#endif
+}
+
+bool nvfp4_sm120_hw_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static int supp = -1;
+    if (supp < 0) {
+        const char* dis = std::getenv("H3_DISABLE_SM120_NVFP4");
+        if (dis && dis[0] == '1') {
+            supp = 0;
+        } else {
+            int dev = 0, major = 0;
+            supp = (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    major >= 12) ? 1 : 0;
+        }
+    }
+    return supp == 1;
+#else
+    return false;
+#endif
+}
+
+Tensor h3_invert_smooth_scale_bf16(const Tensor& smooth_scale_bf16) {
+    if (smooth_scale_bf16.dtype() != DataType::BF16 || smooth_scale_bf16.backend() != Backend::CUDA)
+        throw std::invalid_argument("h3_invert_smooth_scale_bf16 expects CUDA BF16");
+    const int n = static_cast<int>(smooth_scale_bf16.numel());
+    Tensor out(smooth_scale_bf16.shape(), DataType::BF16, Backend::CUDA);
+    invert_bf16_kernel<<<(n + 255) / 256, 256>>>(
+        static_cast<const __nv_bfloat16*>(smooth_scale_bf16.data()),
+        static_cast<__nv_bfloat16*>(out.data()), n);
+    cuda_check(cudaGetLastError());
+    return out;
+}
+
+void h3_smooth_quantize_nvfp4_swizzled(const Tensor& input, const Tensor& inv_smooth_bf16,
+                                       Tensor& x_fp4, Tensor& x_scales, float act_gscale,
+                                       bool use_h16, Tensor* x_bf16_out) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const float inv_gs = 1.0f / act_gscale;
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    __nv_bfloat16* x_bf16 = (x_bf16_out && x_bf16_out->data())
+        ? static_cast<__nv_bfloat16*>(x_bf16_out->data()) : nullptr;
+    if (input.dtype() == DataType::FP32) {
+        if (use_h16)
+            smooth_quantize_nvfp4_swizzled_kernel<float, true><<<m_scale, 256>>>(
+                static_cast<const float*>(input.data()), inv_sm,
+                static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+                x_bf16, m, m_pad, k, inv_gs);
+        else
+            smooth_quantize_nvfp4_swizzled_kernel<float, false><<<m_scale, 256>>>(
+                static_cast<const float*>(input.data()), inv_sm,
+                static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+                x_bf16, m, m_pad, k, inv_gs);
+    } else if (input.dtype() == DataType::BF16) {
+        if (use_h16)
+            smooth_quantize_nvfp4_swizzled_kernel<__nv_bfloat16, true><<<m_scale, 256>>>(
+                static_cast<const __nv_bfloat16*>(input.data()), inv_sm,
+                static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+                x_bf16, m, m_pad, k, inv_gs);
+        else
+            smooth_quantize_nvfp4_swizzled_kernel<__nv_bfloat16, false><<<m_scale, 256>>>(
+                static_cast<const __nv_bfloat16*>(input.data()), inv_sm,
+                static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+                x_bf16, m, m_pad, k, inv_gs);
+    } else {
+        throw std::invalid_argument("h3_smooth_quantize_nvfp4_swizzled expects FP32 or BF16 input");
+    }
+    cuda_check(cudaGetLastError());
+#else
+    (void)input; (void)inv_smooth_bf16; (void)x_fp4; (void)x_scales; (void)act_gscale; (void)use_h16; (void)x_bf16_out;
+    throw std::runtime_error("SM120 SVDQuant NVFP4 requires CUDA 12.8+");
+#endif
+}
+
+void h3_rms_modulate_smooth_nvfp4_swizzled(const Tensor& input, const Tensor& norm_weight,
+                                           const Tensor& mods, const Tensor& indices, int mod_offset,
+                                           const Tensor& inv_smooth_bf16,
+                                           Tensor& x_fp4, Tensor& x_scales, float act_gscale,
+                                           bool use_h16, Tensor& x_bf16_out) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    if (use_h16)
+        rms_modulate_smooth_nvfp4_swizzled_kernel<true><<<m_scale, 256>>>(
+            static_cast<const float*>(input.data()), static_cast<const float*>(norm_weight.data()),
+            static_cast<const float*>(mods.data()), static_cast<const int*>(indices.data()),
+            mod_offset, inv_sm,
+            static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()), m, m_pad, k, 1.0f / act_gscale);
+    else
+        rms_modulate_smooth_nvfp4_swizzled_kernel<false><<<m_scale, 256>>>(
+            static_cast<const float*>(input.data()), static_cast<const float*>(norm_weight.data()),
+            static_cast<const float*>(mods.data()), static_cast<const int*>(indices.data()),
+            mod_offset, inv_sm,
+            static_cast<uint8_t*>(x_fp4.data()), static_cast<uint8_t*>(x_scales.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()), m, m_pad, k, 1.0f / act_gscale);
+    cuda_check(cudaGetLastError());
+#else
+    (void)input; (void)norm_weight; (void)mods; (void)indices; (void)mod_offset;
+    (void)inv_smooth_bf16; (void)x_fp4; (void)x_scales; (void)act_gscale; (void)use_h16; (void)x_bf16_out;
+    throw std::runtime_error("SM120 SVDQuant NVFP4 requires CUDA 12.8+");
+#endif
+}
+
+void h3_bf16_swiglu_smooth_nvfp4_swizzled(const void* fc1_bf16, const Tensor& fc1_bias,
+                                          int m, int inner_k,
+                                          const Tensor& inv_smooth_bf16,
+                                          Tensor& x_fp4_out, Tensor& x_scales_out, float act_gscale,
+                                          bool use_h16, Tensor& x_bf16_out) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    if (use_h16)
+        bf16_swiglu_smooth_nvfp4_swizzled_kernel<true><<<m_scale, 256>>>(
+            static_cast<const __nv_bfloat16*>(fc1_bf16),
+            fc1_bias.data() ? static_cast<const float*>(fc1_bias.data()) : nullptr,
+            inv_sm, m, m_pad, inner_k, 1.0f / act_gscale,
+            static_cast<uint8_t*>(x_fp4_out.data()), static_cast<uint8_t*>(x_scales_out.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()));
+    else
+        bf16_swiglu_smooth_nvfp4_swizzled_kernel<false><<<m_scale, 256>>>(
+            static_cast<const __nv_bfloat16*>(fc1_bf16),
+            fc1_bias.data() ? static_cast<const float*>(fc1_bias.data()) : nullptr,
+            inv_sm, m, m_pad, inner_k, 1.0f / act_gscale,
+            static_cast<uint8_t*>(x_fp4_out.data()), static_cast<uint8_t*>(x_scales_out.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()));
+    cuda_check(cudaGetLastError());
+#else
+    (void)fc1_bf16; (void)fc1_bias; (void)m; (void)inner_k; (void)inv_smooth_bf16;
+    (void)x_fp4_out; (void)x_scales_out; (void)act_gscale; (void)use_h16; (void)x_bf16_out;
+    throw std::runtime_error("SM120 SVDQuant NVFP4 requires CUDA 12.8+");
+#endif
+}
+
+void h3_nvfp4_add_lora_r32_bf16_inplace(const void* x_bf16, int m,
+                                        const Tensor& lora_down_bf16,
+                                        const Tensor& lora_up_bf16,
+                                        void* out_bf16_raw) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!lora_down_bf16.data() || !lora_up_bf16.data() || m <= 0) return;
+    const int r = static_cast<int>(lora_down_bf16.size(0));
+    const int k = static_cast<int>(lora_down_bf16.size(1));
+    const int n = static_cast<int>(lora_up_bf16.size(0));
+    const int64_t tmp_elems = int64_t(m) * r;
+    if (sm120_ws.lora_tmp_elems < tmp_elems) {
+        sm120_ws.lora_tmp = Tensor({tmp_elems}, DataType::BF16, Backend::CUDA);
+        sm120_ws.lora_tmp_elems = tmp_elems;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    // T [m, r] = X [m, k] @ L_down^T [k, r]  (col-major: T^T [r, m] = L_down [r, k] @ X^T [k, m])
+    if (cublasGemmEx(sm120_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+                     r, m, k, &one,
+                     lora_down_bf16.data(), CUDA_R_16BF, k,
+                     x_bf16, CUDA_R_16BF, k,
+                     &zero, sm120_ws.lora_tmp.data(), CUDA_R_16BF, r,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cuBLAS SVDQuant lora_down GEMM failed");
+    }
+    // out [m, n] += T [m, r] @ L_up^T [r, n] (col-major: out^T [n, m] += L_up [n, r] @ T^T [r, m])
+    if (cublasGemmEx(sm120_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+                     n, m, r, &one,
+                     lora_up_bf16.data(), CUDA_R_16BF, r,
+                     sm120_ws.lora_tmp.data(), CUDA_R_16BF, r,
+                     &one, out_bf16_raw, CUDA_R_16BF, n,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cuBLAS SVDQuant lora_up GEMM failed");
+    }
+#else
+    (void)x_bf16; (void)m; (void)lora_down_bf16; (void)lora_up_bf16; (void)out_bf16_raw;
+    throw std::runtime_error("SM120 SVDQuant LoRA requires CUDA 12.8+");
+#endif
+}
+
+Tensor h3_svdquant_linear_nvfp4_sm120_tc(const Tensor& input,
+                                         const Tensor& inv_smooth_bf16,
+                                         const Tensor& lora_down_bf16,
+                                         const Tensor& lora_up_bf16,
+                                         const Tensor& packed_weight,
+                                         const Tensor& swizzled_weight_scales,
+                                         float global_scale,
+                                         const Tensor& bias,
+                                         bool use_h16) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int n = static_cast<int>(packed_weight.size(0));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const int64_t fp4_bytes = int64_t(m_pad) * (k / 2);
+    const int64_t sc_bytes = int64_t(m_scale) * (k / 16);
+    const int64_t x_elems = int64_t(m) * k;
+    if (sm120_ws.x_fp4_bytes < fp4_bytes) {
+        sm120_ws.x_fp4 = Tensor({fp4_bytes}, DataType::UINT8, Backend::CUDA);
+        sm120_ws.x_fp4_bytes = fp4_bytes;
+    }
+    if (sm120_ws.x_scales_bytes < sc_bytes) {
+        sm120_ws.x_scales = Tensor({sc_bytes}, DataType::FP8_E4M3, Backend::CUDA);
+        sm120_ws.x_scales_bytes = sc_bytes;
+    }
+    if (input.dtype() != DataType::BF16 && sm120_ws.x_bf16_elems < x_elems) {
+        sm120_ws.x_bf16 = Tensor({x_elems}, DataType::BF16, Backend::CUDA);
+        sm120_ws.x_bf16_elems = x_elems;
+    }
+    Tensor x_fp4_v = sm120_ws.x_fp4.slice_first_dim(0, fp4_bytes);
+    Tensor x_sc_v = sm120_ws.x_scales.slice_first_dim(0, sc_bytes);
+    Tensor x_bf16_v = (input.dtype() == DataType::BF16)
+        ? Tensor() : sm120_ws.x_bf16.slice_first_dim(0, x_elems);
+    constexpr float act_gscale = 1.0f / 16.0f;
+    h3_smooth_quantize_nvfp4_swizzled(
+        input, inv_smooth_bf16, x_fp4_v, x_sc_v, act_gscale, use_h16,
+        input.dtype() == DataType::BF16 ? nullptr : &x_bf16_v);
+    void* out_bf16 = const_cast<void*>(h3_nvfp4_gemm_sm120_raw(
+        x_fp4_v, x_sc_v, m, packed_weight, swizzled_weight_scales, global_scale * act_gscale));
+    const void* x_for_lora = (input.dtype() == DataType::BF16) ? input.data() : x_bf16_v.data();
+    h3_nvfp4_add_lora_r32_bf16_inplace(x_for_lora, m, lora_down_bf16, lora_up_bf16, out_bf16);
+    Tensor out({m, n}, DataType::FP32, Backend::CUDA);
+    dim3 block(128, 1);
+    dim3 grid(((n + 3) / 4 + 127) / 128, m);
+    bf16_to_fp32_bias_kernel<<<grid, block>>>(
+        static_cast<const __nv_bfloat16*>(out_bf16),
+        bias.data() ? static_cast<const float*>(bias.data()) : nullptr,
+        static_cast<float*>(out.data()), m, n);
+    cuda_check(cudaGetLastError());
+    return out;
+#else
+    (void)input; (void)inv_smooth_bf16; (void)lora_down_bf16; (void)lora_up_bf16;
+    (void)packed_weight; (void)swizzled_weight_scales; (void)global_scale; (void)bias; (void)use_h16;
+    throw std::runtime_error("SM120 SVDQuant NVFP4 linear requires CUDA 12.8+");
 #endif
 }
 

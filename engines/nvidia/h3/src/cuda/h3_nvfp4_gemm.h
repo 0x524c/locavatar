@@ -133,4 +133,51 @@ Tensor h3_convrot_linear_nvfp4_sm120_tc(const Tensor& input, const Tensor& packe
                                         const Tensor& swizzled_weight_scales, float global_scale,
                                         const Tensor& bias);
 
+// True on Blackwell SM 12.0+ with CUDA 12.8+ (unless H3_DISABLE_SM120_NVFP4=1).
+// Used automatically for calibrated SVDQuant-r32 + SmoothQuant NVFP4 checkpoints.
+bool nvfp4_sm120_hw_supported();
+
+// Elementwise BF16 reciprocal (1.0f / smooth_scale) computed once per layer at load time.
+Tensor h3_invert_smooth_scale_bf16(const Tensor& smooth_scale_bf16);
+
+// Single-pass SmoothQuant (+ optional Block-16 Hadamard) + Block-16 NVFP4 + SWIZZLE_32_4_4.
+// Optionally writes raw BF16 activation [M, K] into `x_bf16_out` for the rank-32 SVDQuant branch.
+void h3_smooth_quantize_nvfp4_swizzled(const Tensor& input, const Tensor& inv_smooth_bf16,
+                                       Tensor& x_fp4, Tensor& x_scales, float act_gscale,
+                                       bool use_h16, Tensor* x_bf16_out = nullptr);
+
+// Fused RMSNorm + AdaLN Modulate + SmoothQuant (+ optional H16) + Block-16 NVFP4,
+// simultaneously writing unsmoothed modulated BF16 [M, K] into `x_bf16_out` for rank-32 LoRA.
+void h3_rms_modulate_smooth_nvfp4_swizzled(const Tensor& input, const Tensor& norm_weight,
+                                           const Tensor& mods, const Tensor& indices, int mod_offset,
+                                           const Tensor& inv_smooth_bf16,
+                                           Tensor& x_fp4, Tensor& x_scales, float act_gscale,
+                                           bool use_h16, Tensor& x_bf16_out);
+
+// Fused BF16 FC1 -> bias + SwiGLU + SmoothQuant (+ optional H16) + Block-16 NVFP4,
+// simultaneously writing unsmoothed SwiGLU BF16 [M, inner_k] into `x_bf16_out` for rank-32 LoRA.
+void h3_bf16_swiglu_smooth_nvfp4_swizzled(const void* fc1_bf16, const Tensor& fc1_bias,
+                                          int m, int inner_k,
+                                          const Tensor& inv_smooth_bf16,
+                                          Tensor& x_fp4_out, Tensor& x_scales_out, float act_gscale,
+                                          bool use_h16, Tensor& x_bf16_out);
+
+// Accumulates rank-R SVDQuant BF16 residual branch in-place into `out_bf16` [m_pad, N]:
+//   out_bf16[0..m) += (x_bf16[0..m) @ lora_down^T) @ lora_up^T
+void h3_nvfp4_add_lora_r32_bf16_inplace(const void* x_bf16, int m,
+                                        const Tensor& lora_down_bf16,
+                                        const Tensor& lora_up_bf16,
+                                        void* out_bf16_raw);
+
+// Standalone Blackwell SVDQuant-r32 + SmoothQuant NVFP4 linear (returns FP32 [M, N]).
+Tensor h3_svdquant_linear_nvfp4_sm120_tc(const Tensor& input,
+                                         const Tensor& inv_smooth_bf16,
+                                         const Tensor& lora_down_bf16,
+                                         const Tensor& lora_up_bf16,
+                                         const Tensor& packed_weight,
+                                         const Tensor& swizzled_weight_scales,
+                                         float global_scale,
+                                         const Tensor& bias,
+                                         bool use_h16);
+
 } // namespace h3::cuda

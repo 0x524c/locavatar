@@ -1424,7 +1424,7 @@ struct PersistentEngine {
             {"disk_cache_hit", disk_cache_hit},
             {"streaming_vae", !use_dwd}, {"async_vae", async_vae},
             {"width", width}, {"height", height}, {"frames", total_frames}, {"chunks", num_chunks},
-            {"steps", steps}, {"math_mode", math_mode}, {"nvfp4_backend", cuda::nvfp4_execution_backend()},
+            {"steps", steps}, {"math_mode", math_mode}, {"nvfp4_backend", dit->active_nvfp4_backend()},
             {"use_dwd", use_dwd}, {"driving_audio", driving_audio},
             {"condition_encode_s", cond_encode_s}, {"text_encode_s", text_encode_s},
             {"prefill_s", prefill_s}, {"ttff_s", ttff_s},

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <set>
 #include <iostream>
@@ -89,6 +90,60 @@ H3Transformer::H3Transformer(const std::string& path) {
         dwd_adapter_path_ = path;
         std::cerr << "Detected embedded Pi-H3 DWD pixel head inside DiT checkpoint: " << path << '\n' << std::flush;
     }
+    if (weights_.has_tensor("blocks.0.attn.qkv_proj.lora_down") &&
+        weights_.has_tensor("blocks.0.attn.qkv_proj.lora_up") &&
+        weights_.has_tensor("blocks.0.attn.qkv_proj.smooth_scale")) {
+        is_svdquant_nvfp4_ = true;
+        if (weights_.has_tensor("blocks.0.attn.qkv_proj.comfy_quant")) {
+            auto meta = weights_.get_tensor("blocks.0.attn.qkv_proj.comfy_quant");
+            const auto* first = static_cast<const char*>(meta.data());
+            const auto policy = nlohmann::json::parse(first, first + meta.numel());
+            svdquant_hadamard_ = policy.value("hadamard", 0);
+        }
+        std::cerr << "Detected SVDQuant-r32 SmoothQuant NVFP4 DiT checkpoint (hadamard="
+                  << svdquant_hadamard_ << "): " << path << '\n' << std::flush;
+    }
+    if (const char* dump = std::getenv("H3_DUMP_ACT_SCALES"); dump && dump[0]) {
+        act_dump_path_ = dump;
+        std::cerr << "H3 activation scale calibration enabled -> " << act_dump_path_ << '\n' << std::flush;
+    }
+}
+
+std::string H3Transformer::active_nvfp4_backend() const {
+    if (is_svdquant_nvfp4_ && cuda::nvfp4_sm120_hw_supported()) {
+        return (svdquant_hadamard_ == 16) ? "sm120_svdquant_r32_h16_nvfp4" : "sm120_svdquant_r32_nvfp4";
+    }
+    return cuda::nvfp4_execution_backend();
+}
+
+void H3Transformer::dump_act_stats() const {
+    if (act_dump_path_.empty() || act_stats_.empty()) return;
+    std::ofstream f(act_dump_path_, std::ios::binary);
+    if (!f) return;
+    const uint32_t n_entries = static_cast<uint32_t>(act_stats_.size());
+    f.write("H3AS0001", 8);
+    f.write(reinterpret_cast<const char*>(&n_entries), sizeof(n_entries));
+    for (const auto& [name, st] : act_stats_) {
+        const uint32_t name_len = static_cast<uint32_t>(name.size());
+        const uint32_t k = static_cast<uint32_t>(st.sum_sq.size());
+        f.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+        f.write(name.data(), name_len);
+        f.write(reinterpret_cast<const char*>(&k), sizeof(k));
+        std::vector<float> rms(k);
+        const double denom = std::max<double>(1.0, double(st.count));
+        for (uint32_t i = 0; i < k; ++i) rms[i] = static_cast<float>(std::sqrt(st.sum_sq[i] / denom));
+        f.write(reinterpret_cast<const char*>(rms.data()), size_t(k) * sizeof(float));
+        f.write(reinterpret_cast<const char*>(st.amax.data()), size_t(k) * sizeof(float));
+    }
+    std::cerr << "Wrote H3 activation scales (" << n_entries << " projections) -> " << act_dump_path_ << '\n' << std::flush;
+}
+
+const Tensor& H3Transformer::get_inv_smooth_scale(const std::string& prefix) {
+    auto it = inv_smooth_scales_.find(prefix);
+    if (it != inv_smooth_scales_.end()) return it->second;
+    auto sm = device_weight(weights_, prefix + ".smooth_scale", "base:" + prefix + ".smooth_scale", false);
+    auto inv = cuda::h3_invert_smooth_scale_bf16(sm);
+    return inv_smooth_scales_.emplace(prefix, std::move(inv)).first->second;
 }
 
 void H3Transformer::set_weight_cache_budget(size_t bytes) {
@@ -100,6 +155,7 @@ void H3Transformer::set_weight_cache_budget(size_t bytes) {
 }
 
 H3Transformer::~H3Transformer() {
+    dump_act_stats();
     // A future wait is retirement, not cancellation. Normal consumers/clear
     // collect errors via get(); unwinding must still wait without throwing.
     if (prefault_future_.valid()) prefault_future_.wait();
@@ -159,6 +215,7 @@ void H3Transformer::clear_weight_cache() {
     scalar_metadata_.clear();
     nvfp4_row_scales_.clear();
     nvfp4_swizzled_scales_.clear();
+    inv_smooth_scales_.clear();
     int8_weight_cache_.clear();
     merged_qkv_host_.clear();
     merged_qkv_host_bytes_ = 0;
@@ -505,6 +562,40 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
         prefix.starts_with("blocks.") && prefix.ends_with(".attn.qkv_proj"))
         return merged_qkv_project(input, prefix);
     auto weight = device_weight(weights_, prefix + ".weight", "base:" + prefix + ".weight");
+    if (!act_dump_path_.empty() && prefix.starts_with("blocks.")) {
+        Tensor cpu_in = input.to_cpu();
+        const int64_t rows = cpu_in.size(0);
+        const int64_t cols = cpu_in.size(1);
+        auto& st = act_stats_[prefix];
+        if (st.sum_sq.empty()) {
+            st.sum_sq.assign(cols, 0.0);
+            st.amax.assign(cols, 0.0f);
+        }
+        if (cpu_in.dtype() == DataType::FP32) {
+            const float* p = static_cast<const float*>(cpu_in.data());
+            for (int64_t r = 0; r < rows; ++r) {
+                const float* row = p + r * cols;
+                for (int64_t c = 0; c < cols; ++c) {
+                    const float v = row[c];
+                    const float av = std::fabs(v);
+                    st.sum_sq[c] += double(v) * double(v);
+                    if (av > st.amax[c]) st.amax[c] = av;
+                }
+            }
+        } else if (cpu_in.dtype() == DataType::BF16) {
+            const uint16_t* p = static_cast<const uint16_t*>(cpu_in.data());
+            for (int64_t r = 0; r < rows; ++r) {
+                const uint16_t* row = p + r * cols;
+                for (int64_t c = 0; c < cols; ++c) {
+                    const float v = bf16_to_float(row[c]);
+                    const float av = std::fabs(v);
+                    st.sum_sq[c] += double(v) * double(v);
+                    if (av > st.amax[c]) st.amax[c] = av;
+                }
+            }
+        }
+        st.count += rows;
+    }
     Tensor bias;
     if (weights_.has_tensor(prefix + ".bias")) bias = device_weight(weights_, prefix + ".bias", "base:" + prefix + ".bias", true);
     Tensor output;
@@ -514,14 +605,16 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
                 !weights_.has_tensor(prefix + ".comfy_quant") ||
                 weights_.tensor_dtype(prefix + ".weight_scale") != DataType::FP8_E4M3 ||
                 weights_.tensor_shape(prefix + ".weight_scale") != std::vector<int64_t>{weight.size(0), weight.size(1) / 8})
-                throw std::runtime_error("Invalid NVFP4 ConvRot base checkpoint metadata: " + prefix);
+                throw std::runtime_error("Invalid NVFP4 base checkpoint metadata: " + prefix);
             auto metadata = weights_.get_tensor(prefix + ".comfy_quant");
             if (metadata.dtype() != DataType::UINT8)
-                throw std::runtime_error("Expected U8 comfy_quant for NVFP4 ConvRot: " + prefix);
+                throw std::runtime_error("Expected U8 comfy_quant for NVFP4: " + prefix);
             const auto* first = static_cast<const char*>(metadata.data());
             const auto policy = nlohmann::json::parse(first, first + metadata.numel());
-            if (policy.value("format", std::string()) != "nvfp4" ||
-                !policy.value("convrot", false) || policy.value("convrot_groupsize", 0) != 256)
+            if (policy.value("format", std::string()) != "nvfp4")
+                throw std::runtime_error("Unsupported NVFP4 checkpoint policy: " + prefix);
+            if (!is_svdquant_nvfp4_ &&
+                (!policy.value("convrot", false) || policy.value("convrot_groupsize", 0) != 256))
                 throw std::runtime_error("Unsupported NVFP4 ConvRot checkpoint policy: " + prefix);
             validated_convrot_.insert(prefix);
         }
@@ -537,6 +630,21 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
             scale2 = static_cast<const float*>(s2.data())[0];
             scalar_metadata_.emplace(s2_key, scale2);
         }
+        if (is_svdquant_nvfp4_) {
+            auto sw_it = nvfp4_swizzled_scales_.find(prefix);
+            const Tensor* sw_ptr = nullptr;
+            if (sw_it != nvfp4_swizzled_scales_.end()) {
+                sw_ptr = &sw_it->second;
+            } else {
+                auto block_scales = device_weight(weights_, prefix + ".weight_scale", "base:" + prefix + ".weight_scale", false);
+                sw_ptr = &get_nvfp4_swizzled_scales(prefix, block_scales);
+            }
+            const auto& inv_sm = get_inv_smooth_scale(prefix);
+            auto l_down = device_weight(weights_, prefix + ".lora_down", "base:" + prefix + ".lora_down", false);
+            auto l_up = device_weight(weights_, prefix + ".lora_up", "base:" + prefix + ".lora_up", false);
+            output = cuda::h3_svdquant_linear_nvfp4_sm120_tc(
+                input, inv_sm, l_down, l_up, weight, *sw_ptr, scale2, bias, svdquant_hadamard_ == 16);
+        } else {
         const std::string backend = cuda::nvfp4_execution_backend();
         if (backend == "sm120_hw_nvfp4_tc" &&
             std::string(cuda::linear_math_mode()) == "nvfp4" &&
@@ -560,6 +668,7 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
         } else {
             auto block_scales = device_weight(weights_, prefix + ".weight_scale", "base:" + prefix + ".weight_scale", false);
             output = cuda::convrot_linear_nvfp4(input, weight, block_scales, scale2, bias);
+        }
         }
     } else if (weight.dtype() == DataType::INT8) {
         if (!validated_convrot_.contains(prefix)) {
@@ -1532,13 +1641,172 @@ Tensor H3Transformer::block_kv_with_features(const Tensor& hidden, int index, co
     const int lq = static_cast<int>(hidden.size(0));
     const std::string nvfp4_backend = cuda::nvfp4_execution_backend();
     const bool is_nvfp4_block =
-        loras_.empty() && lq >= 16 &&
+        act_dump_path_.empty() && loras_.empty() && lq >= 16 &&
         std::string(cuda::linear_math_mode()) == "nvfp4" &&
         weights_.tensor_dtype(prefix + ".attn.qkv_proj.weight") == DataType::UINT8;
-    const bool use_fused_nvfp4_sm120 = is_nvfp4_block && nvfp4_backend == "sm120_hw_nvfp4_tc";
-    const bool use_fused_nvfp4_i8 = is_nvfp4_block && nvfp4_backend == "sm89_nvfp4_int8_tc";
+    const bool use_fused_svdquant_sm120 = is_nvfp4_block && is_svdquant_nvfp4_ && cuda::nvfp4_sm120_hw_supported();
+    const bool use_fused_nvfp4_sm120 = is_nvfp4_block && !is_svdquant_nvfp4_ && nvfp4_backend == "sm120_hw_nvfp4_tc";
+    const bool use_fused_nvfp4_i8 = is_nvfp4_block && !is_svdquant_nvfp4_ && nvfp4_backend == "sm89_nvfp4_int8_tc";
 
     auto& block_cache = cache.blocks[index];
+
+    if (use_fused_svdquant_sm120) {
+        const int m_pad = (lq + 15) & ~15;
+        const int m_scale = (m_pad + 127) & ~127;
+        const int64_t need_fp4 = int64_t(m_pad) * (14336 / 2);
+        const int64_t need_sc = int64_t(m_scale) * (14336 / 16);
+        const int64_t need_bf16 = int64_t(lq) * 14336;
+        if (kv_x_fp4_bytes_ < need_fp4) {
+            kv_x_fp4_buf_ = Tensor({need_fp4}, DataType::UINT8, Backend::CUDA);
+            kv_x_fp4_bytes_ = need_fp4;
+        }
+        if (kv_x_fp4_scales_bytes_ < need_sc) {
+            kv_x_fp4_scales_buf_ = Tensor({need_sc}, DataType::FP8_E4M3, Backend::CUDA);
+            kv_x_fp4_scales_bytes_ = need_sc;
+        }
+        if (kv_x_bf16_elems_ < need_bf16) {
+            kv_x_bf16_buf_ = Tensor({need_bf16}, DataType::BF16, Backend::CUDA);
+            kv_x_bf16_elems_ = need_bf16;
+        }
+        if (kv_qkv_tokens_ < lq) {
+            kv_q_rot_buf_ = Tensor({56, lq, 128}, DataType::BF16, Backend::CUDA);
+            kv_k_tmp_buf_ = Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA);
+            kv_v_tmp_buf_ = Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA);
+            kv_qkv_tokens_ = lq;
+        }
+        const bool use_h16 = (svdquant_hadamard_ == 16);
+        auto get_svdq_proj = [&](const std::string& pfx, Tensor& w_out, const Tensor*& sw_out,
+                                 Tensor& bias_out, float& s2_out,
+                                 const Tensor*& inv_sm_out, Tensor& ld_out, Tensor& lu_out) {
+            if (weights_.has_tensor(pfx + ".bias"))
+                bias_out = device_weight(weights_, pfx + ".bias", "base:" + pfx + ".bias", true);
+            else
+                bias_out = Tensor();
+            w_out = device_weight(weights_, pfx + ".weight", "base:" + pfx + ".weight");
+            ld_out = device_weight(weights_, pfx + ".lora_down", "base:" + pfx + ".lora_down", false);
+            lu_out = device_weight(weights_, pfx + ".lora_up", "base:" + pfx + ".lora_up", false);
+            inv_sm_out = &get_inv_smooth_scale(pfx);
+            const std::string s2_key = "base:" + pfx + ".weight_scale_2";
+            auto sit = scalar_metadata_.find(s2_key);
+            if (sit != scalar_metadata_.end()) {
+                s2_out = sit->second;
+            } else {
+                auto t = weights_.get_tensor(pfx + ".weight_scale_2");
+                s2_out = static_cast<const float*>(t.data())[0];
+                scalar_metadata_.emplace(s2_key, s2_out);
+            }
+            auto sw_it = nvfp4_swizzled_scales_.find(pfx);
+            if (sw_it != nvfp4_swizzled_scales_.end()) {
+                sw_out = &sw_it->second;
+            } else {
+                auto bs = device_weight(weights_, pfx + ".weight_scale", "base:" + pfx + ".weight_scale", false);
+                sw_out = &get_nvfp4_swizzled_scales(pfx, bs);
+            }
+        };
+
+        constexpr float kActScaleNorm = 1.0f / 16.0f;
+        constexpr float kActScaleSwiGLU = 1.0f / 4.0f;
+
+        Tensor x_fp4_5376 = kv_x_fp4_buf_.slice_first_dim(0, int64_t(m_pad) * (5376 / 2));
+        Tensor x_sc_5376 = kv_x_fp4_scales_buf_.slice_first_dim(0, int64_t(m_scale) * (5376 / 16));
+        Tensor x_bf16_5376 = kv_x_bf16_buf_.slice_first_dim(0, int64_t(lq) * 5376);
+
+        // 1. QKV: Fused RMSNorm1 + AdaLN + SmoothQuant (+H16) + NVFP4 TC + Rank-32 BF16 Branch
+        Tensor w_qkv, b_qkv, ld_qkv, lu_qkv;
+        const Tensor *sw_qkv = nullptr, *sm_qkv = nullptr;
+        float s2_qkv = 1.0f;
+        get_svdq_proj(prefix + ".attn.qkv_proj", w_qkv, sw_qkv, b_qkv, s2_qkv, sm_qkv, ld_qkv, lu_qkv);
+        cuda::h3_rms_modulate_smooth_nvfp4_swizzled(
+            hidden, norm1_weight, mods, indices, 0, *sm_qkv, x_fp4_5376, x_sc_5376, kActScaleNorm, use_h16, x_bf16_5376);
+        void* qkv_bf16 = const_cast<void*>(cuda::h3_nvfp4_gemm_sm120_raw(
+            x_fp4_5376, x_sc_5376, lq, w_qkv, *sw_qkv, s2_qkv * kActScaleNorm));
+        cuda::h3_nvfp4_add_lora_r32_bf16_inplace(x_bf16_5376.data(), lq, ld_qkv, lu_qkv, qkv_bf16);
+
+        const int64_t qkv_elems = int64_t(56) * lq * 128;
+        Tensor q_rot = kv_q_rot_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                           .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        Tensor k_cur = persist ? Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA)
+                               : kv_k_tmp_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                                     .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        Tensor v_cur = persist ? Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA)
+                               : kv_v_tmp_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                                     .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        const bool k_cur_roped = !persist || persist_roped;
+        cuda::h3_bf16_prepare_qkv_kvcache(
+            qkv_bf16, b_qkv, qn, kn, inv, query_positions, q_rot, k_cur, v_cur, lq, k_cur_roped);
+
+        if (persist && skip_post_kv) {
+            block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), k_cur_roped};
+            return hidden;
+        }
+
+        // 2. Rectangular SageAttention INT8 (or FlashAttn BF16)
+        std::vector<const Tensor*> k_segs, v_segs;
+        std::vector<uint8_t> k_roped;
+        k_segs.reserve(prefix_keys.size() + 1);
+        v_segs.reserve(prefix_keys.size() + 1);
+        k_roped.reserve(prefix_keys.size() + 1);
+        for (const auto& pk : prefix_keys) {
+            auto it = block_cache.find(pk);
+            if (it == block_cache.end())
+                throw std::runtime_error("Missing KV cache prefix entry: " + pk);
+            k_segs.push_back(&it->second.key);
+            v_segs.push_back(&it->second.value);
+            k_roped.push_back(it->second.roped ? 1 : 0);
+        }
+        k_segs.push_back(&k_cur);
+        v_segs.push_back(&v_cur);
+        k_roped.push_back(k_cur_roped ? 1 : 0);
+
+        Tensor attended_bf16 = cuda::h3_attend_with_kvcache_bf16(
+            q_rot, k_segs, v_segs, key_positions, inv, &k_roped, index, prefix_pos_hash);
+        if (persist) {
+            block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), k_cur_roped};
+        }
+
+        // 3. OutProj: SmoothQuant (+H16) + NVFP4 TC + Rank-32 BF16 Branch -> Gated Residual 1
+        Tensor x_fp4_7168 = kv_x_fp4_buf_.slice_first_dim(0, int64_t(m_pad) * (7168 / 2));
+        Tensor x_sc_7168 = kv_x_fp4_scales_buf_.slice_first_dim(0, int64_t(m_scale) * (7168 / 16));
+        Tensor w_out, b_out, ld_out, lu_out;
+        const Tensor *sw_out = nullptr, *sm_out = nullptr;
+        float s2_out = 1.0f;
+        get_svdq_proj(prefix + ".attn.out_proj", w_out, sw_out, b_out, s2_out, sm_out, ld_out, lu_out);
+        cuda::h3_smooth_quantize_nvfp4_swizzled(
+            attended_bf16, *sm_out, x_fp4_7168, x_sc_7168, kActScaleNorm, use_h16, nullptr);
+        void* out_bf16 = const_cast<void*>(cuda::h3_nvfp4_gemm_sm120_raw(
+            x_fp4_7168, x_sc_7168, lq, w_out, *sw_out, s2_out * kActScaleNorm));
+        cuda::h3_nvfp4_add_lora_r32_bf16_inplace(attended_bf16.data(), lq, ld_out, lu_out, out_bf16);
+        auto residual = hidden;
+        cuda::h3_bf16_gated_residual_inplace(out_bf16, b_out, residual, mods, indices, 2);
+
+        // 4. FC1 + SwiGLU + FC2: SmoothQuant (+H16) + NVFP4 TC + Rank-32 BF16 Branch -> Gated Residual 2
+        auto norm2_weight = device_weight(weights_, prefix + ".norm2.weight",
+                                          "base:" + prefix + ".norm2.weight", true);
+        Tensor w_fc1, b_fc1, ld_fc1, lu_fc1;
+        const Tensor *sw_fc1 = nullptr, *sm_fc1 = nullptr;
+        float s2_fc1 = 1.0f;
+        get_svdq_proj(prefix + ".mlp.fc1", w_fc1, sw_fc1, b_fc1, s2_fc1, sm_fc1, ld_fc1, lu_fc1);
+        cuda::h3_rms_modulate_smooth_nvfp4_swizzled(
+            residual, norm2_weight, mods, indices, 3, *sm_fc1, x_fp4_5376, x_sc_5376, kActScaleNorm, use_h16, x_bf16_5376);
+        void* fc1_bf16 = const_cast<void*>(cuda::h3_nvfp4_gemm_sm120_raw(
+            x_fp4_5376, x_sc_5376, lq, w_fc1, *sw_fc1, s2_fc1 * kActScaleNorm));
+        cuda::h3_nvfp4_add_lora_r32_bf16_inplace(x_bf16_5376.data(), lq, ld_fc1, lu_fc1, fc1_bf16);
+
+        Tensor x_fp4_14336 = kv_x_fp4_buf_.slice_first_dim(0, int64_t(m_pad) * (14336 / 2));
+        Tensor x_sc_14336 = kv_x_fp4_scales_buf_.slice_first_dim(0, int64_t(m_scale) * (14336 / 16));
+        Tensor x_bf16_14336 = kv_x_bf16_buf_.slice_first_dim(0, int64_t(lq) * 14336);
+        Tensor w_fc2, b_fc2, ld_fc2, lu_fc2;
+        const Tensor *sw_fc2 = nullptr, *sm_fc2 = nullptr;
+        float s2_fc2 = 1.0f;
+        get_svdq_proj(prefix + ".mlp.fc2", w_fc2, sw_fc2, b_fc2, s2_fc2, sm_fc2, ld_fc2, lu_fc2);
+        cuda::h3_bf16_swiglu_smooth_nvfp4_swizzled(
+            fc1_bf16, b_fc1, lq, 14336, *sm_fc2, x_fp4_14336, x_sc_14336, kActScaleSwiGLU, use_h16, x_bf16_14336);
+        void* fc2_bf16 = const_cast<void*>(cuda::h3_nvfp4_gemm_sm120_raw(
+            x_fp4_14336, x_sc_14336, lq, w_fc2, *sw_fc2, s2_fc2 * kActScaleSwiGLU));
+        cuda::h3_nvfp4_add_lora_r32_bf16_inplace(x_bf16_14336.data(), lq, ld_fc2, lu_fc2, fc2_bf16);
+        cuda::h3_bf16_gated_residual_inplace(fc2_bf16, b_fc2, residual, mods, indices, 5);
+        return residual;
+    }
 
     if (use_fused_nvfp4_sm120) {
         const int m_pad = (lq + 15) & ~15;
@@ -1585,7 +1853,7 @@ Tensor H3Transformer::block_kv_with_features(const Tensor& hidden, int index, co
         };
 
         constexpr float kActScaleNorm = 1.0f / 16.0f;
-        constexpr float kActScaleSwiGLU = 1.0f / 8.0f;
+        constexpr float kActScaleSwiGLU = 1.0f / 4.0f;
 
         Tensor x_fp4_5376 = kv_x_fp4_buf_.slice_first_dim(0, int64_t(m_pad) * (5376 / 2));
         Tensor x_sc_5376 = kv_x_fp4_scales_buf_.slice_first_dim(0, int64_t(m_scale) * (5376 / 16));
