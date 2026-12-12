@@ -38,7 +38,7 @@ void h3_nvfp4_unpack_to_int8(const Tensor& packed_weight, const Tensor& block_sc
 // blends pixels[3..7] with previous GPU overlap[0..4], updates overlap = pixels[23..27],
 // applies ImageNet denorm, and outputs packed RGB24 UINT8 [emit_frames, H, W, 3] on CUDA.
 Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_gpu,
-                                 bool is_last, int max_frames);
+                                 bool is_last, int max_frames, float sharpen_strength = 0.0f);
 
 // GPU-native VAE spatial tiling helpers (eliminates per-tile D2H + CPU FP32 blending).
 void h3_vae_gather_tile_gpu(const Tensor& latents_gpu, Tensor& tile_gpu, int y0, int x0);

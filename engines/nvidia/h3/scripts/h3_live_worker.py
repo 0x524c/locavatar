@@ -69,6 +69,11 @@ OFFICIAL_REFA2V_MOTION_PROMPT = (
     "<Subject 1> maintains natural eye contact, subtle breathing, natural blinks, and accurate lip-sync matching <Audio 1>."
 )
 
+OFFICIAL_IDLE_MOTION_PROMPT = (
+    "[Shot 1] Static Shot. A clean vertical close-up frames <Subject 1> facing the camera in silence. "
+    "<Subject 1> stays calm and relaxed with a gently closed mouth, natural breathing, occasional blinks, and minimal head movement."
+)
+
 
 def log(msg: str) -> None:
     sys.stderr.write(f"[h3-live-worker] {msg}\n")
@@ -369,8 +374,10 @@ def main() -> None:
     if width > height:
         base_prompt = base_prompt.replace("vertical close-up", "horizontal close-up")
     motion_prompt = OFFICIAL_REFA2V_MOTION_PROMPT
+    idle_motion_prompt = OFFICIAL_IDLE_MOTION_PROMPT
     if width > height:
         motion_prompt = motion_prompt.replace("vertical close-up", "horizontal close-up")
+        idle_motion_prompt = idle_motion_prompt.replace("vertical close-up", "horizontal close-up")
 
     class RefArgs:
         pass
@@ -381,7 +388,8 @@ def main() -> None:
     ra.reference = [args.image.resolve()]
     ra.reference_video = []
     ra.reference_audio = []
-    ra.reference_max_pixels = 262144
+    # Keep reference portrait at full target resolution (avoid pre-blurring 480/512/544 inputs to 262k)
+    ra.reference_max_pixels = max(262144, min(width * height, 1032192))
     ra.reference_video_max_pixels = 65536
     ra.reference_audio_duration = 30.0
     ra.width = width
@@ -532,8 +540,9 @@ def main() -> None:
             turn_req["frames"] = h3_frames
             turn_req["seed"] = seed
             turn_req["source_audio_pcm"] = str(pcm_file)
-            turn_req["motion_prompt"] = motion_prompt
-            turn_req["motion_tokens"] = tok.encode(motion_prompt, add_special_tokens=False).ids
+            active_motion = idle_motion_prompt if quiet else motion_prompt
+            turn_req["motion_prompt"] = active_motion
+            turn_req["motion_tokens"] = tok.encode(active_motion, add_special_tokens=False).ids
 
             daemon.stdin.write((json.dumps({"cmd": "run_request", "request": turn_req}) + "\n").encode("utf-8"))
             daemon.stdin.flush()
