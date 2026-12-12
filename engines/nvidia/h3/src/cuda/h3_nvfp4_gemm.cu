@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace h3::cuda {
@@ -796,15 +798,21 @@ void h3_convrot_quantize_s8_rowwise(const Tensor& input, Tensor& x_i8, Tensor& x
     const int m = static_cast<int>(input.size(0));
     const int k = static_cast<int>(input.size(1));
     const int m_pad = (m + 15) & ~15;
-    if (k % 256 != 0 || k > 16384)
-        throw std::invalid_argument("h3_convrot_quantize_s8_rowwise requires K%256==0 and K<=16384");
+    if (k % 256 != 0 || k > 32768)
+        throw std::invalid_argument("h3_convrot_quantize_s8_rowwise requires K%256==0 and K<=32768");
     const size_t smem = size_t(k) * sizeof(__nv_bfloat16);
     if (input.dtype() == DataType::FP32) {
+        if (smem > 48 * 1024)
+            cuda_check(cudaFuncSetAttribute(convrot_quantize_s8_rowwise_kernel<float>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
         convrot_quantize_s8_rowwise_kernel<float><<<m_pad, 256, smem>>>(
             static_cast<const float*>(input.data()),
             static_cast<int8_t*>(x_i8.data()),
             static_cast<float*>(x_row_scale.data()), m, k);
     } else if (input.dtype() == DataType::BF16) {
+        if (smem > 48 * 1024)
+            cuda_check(cudaFuncSetAttribute(convrot_quantize_s8_rowwise_kernel<__nv_bfloat16>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
         convrot_quantize_s8_rowwise_kernel<__nv_bfloat16><<<m_pad, 256, smem>>>(
             static_cast<const __nv_bfloat16*>(input.data()),
             static_cast<int8_t*>(x_i8.data()),
@@ -1177,13 +1185,13 @@ __device__ __forceinline__ void emit_group256_nvfp4_swizzled_46(
 
     const __nv_fp8_e4m3 sf6_fp8(fminf(fmaxf(amax * (1.0f / 6.0f), 1.0e-6f), 448.0f));
     const float d6 = static_cast<float>(sf6_fp8);
-    const float s6 = (d6 > 0.0f) ? (norm / d6) : 0.0f;
+    const float s6 = (d6 > 0.0f) ? (norm * __frcp_rn(d6)) : 0.0f;
     const float diff6 = norm - quantize_e2m1_val_f32(s6) * d6;
     float err6 = diff6 * diff6;
 
     const __nv_fp8_e4m3 sf4_fp8(fminf(fmaxf(amax * 0.25f, 1.0e-6f), 448.0f));
     const float d4 = static_cast<float>(sf4_fp8);
-    const float s4 = (d4 > 0.0f) ? (norm / d4) : 0.0f;
+    const float s4 = (d4 > 0.0f) ? (norm * __frcp_rn(d4)) : 0.0f;
     const float diff4 = norm - quantize_e2m1_val_f32(s4) * d4;
     float err4 = diff4 * diff4;
 
@@ -1449,6 +1457,9 @@ struct Sm120Scratch {
     Tensor lora_tmp;
     int64_t lora_tmp_elems = 0;
     Tensor scalars; // [0]=alpha, [1]=beta(0)
+    Tensor alpha_pool; // cached unique device alpha floats to eliminate per-GEMM 1-thread launches
+    std::unordered_map<uint32_t, int> alpha_slots;
+    int alpha_count = 0;
 };
 thread_local Sm120Scratch sm120_ws;
 
@@ -1788,9 +1799,28 @@ const void* h3_nvfp4_gemm_sm120_raw(const Tensor& x_fp4, const Tensor& x_scales,
         sm120_ws.scalars = Tensor({2}, DataType::FP32, Backend::CUDA);
         cuda_check(cudaMemsetAsync(sm120_ws.scalars.data(), 0, 8, nullptr));
     }
-    float* alpha_d = static_cast<float*>(sm120_ws.scalars.data());
-    const float* beta_d = alpha_d + 1;
-    set_device_scalar_kernel<<<1, 1>>>(alpha_d, alpha);
+    constexpr int kMaxAlphaSlots = 1024;
+    if (!sm120_ws.alpha_pool.data()) {
+        sm120_ws.alpha_pool = Tensor({kMaxAlphaSlots}, DataType::FP32, Backend::CUDA);
+        sm120_ws.alpha_slots.clear();
+        sm120_ws.alpha_count = 0;
+    }
+    const float* beta_d = static_cast<const float*>(sm120_ws.scalars.data()) + 1;
+    uint32_t alpha_bits = 0;
+    std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+    float* alpha_d = nullptr;
+    auto ait = sm120_ws.alpha_slots.find(alpha_bits);
+    if (ait != sm120_ws.alpha_slots.end()) {
+        alpha_d = static_cast<float*>(sm120_ws.alpha_pool.data()) + ait->second;
+    } else if (sm120_ws.alpha_count < kMaxAlphaSlots) {
+        const int slot = sm120_ws.alpha_count++;
+        alpha_d = static_cast<float*>(sm120_ws.alpha_pool.data()) + slot;
+        cuda_check(cudaMemcpyAsync(alpha_d, &alpha, sizeof(float), cudaMemcpyHostToDevice, nullptr));
+        sm120_ws.alpha_slots.emplace(alpha_bits, slot);
+    } else {
+        alpha_d = static_cast<float*>(sm120_ws.scalars.data());
+        set_device_scalar_kernel<<<1, 1>>>(alpha_d, alpha);
+    }
 
     const void* sa_ptr = swizzled_weight_scales.data();
     const void* sb_ptr = x_scales.data();

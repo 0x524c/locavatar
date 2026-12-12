@@ -99,7 +99,9 @@ def resolve_bundle(
 ) -> H3BundlePaths:
     model_root = (root or DEFAULT_H3_MODEL_ROOT).resolve()
     dit = resolve_dit(model_root, variant=variant, explicit_dit=explicit_dit)
-    text_encoder = (model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors").resolve()
+    te_nvfp4 = model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors"
+    te_int8 = model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    text_encoder = (te_nvfp4 if te_nvfp4.is_file() else te_int8).resolve()
     tokenizer = (model_root / "tokenizer" / "tokenizer.json").resolve()
     full_vae = (model_root / "vae" / "minimax_h3_video_vae_fp16.safetensors").resolve()
     fast8_vae = (model_root / "vae" / "fast-8L" / "decoder.safetensors").resolve()

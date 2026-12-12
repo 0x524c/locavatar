@@ -989,9 +989,9 @@ struct PersistentEngine {
             ? piflow_schedule(steps, req.value("audio_shift", 3.f), pi_max_t, pi_final)
             : noise_schedule(steps, req.value("audio_shift", 3.f), schedule);
 
-        constexpr int sink_chunk_num = 1;
-        constexpr int latest_chunk_num = 2;
-        constexpr int audio_latest_chunk_num = 7;
+        const int sink_chunk_num = std::max(0, req.value("sink_chunk_num", 1));
+        const int latest_chunk_num = std::max(1, req.value("latest_chunk_num", 2));
+        const int audio_latest_chunk_num = std::max(1, req.value("audio_latest_chunk_num", 7));
         constexpr int max_rope_offset = 7;
         constexpr double media_origin = 30000.0;
 
@@ -1229,7 +1229,7 @@ struct PersistentEngine {
                         kv_cache.erase_entry(ak);
                     }
                 }
-                cudaStreamSynchronize(nullptr);
+                if (!reuse_last_step_kv) cudaStreamSynchronize(nullptr);
                 kv_commit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - kv_t0).count();
             }
 

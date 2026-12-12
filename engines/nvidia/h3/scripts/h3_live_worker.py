@@ -320,6 +320,7 @@ def main() -> None:
     ap.add_argument("--force-vae", action="store_true", default=False)
     ap.add_argument("--reuse-last-step-kv", action="store_true", default=False)
     ap.add_argument("--no-reuse-last-step-kv", action="store_true", default=False)
+    ap.add_argument("--h3-sink-chunk-num", type=int, default=None)
     ap.add_argument("--nanovsr", type=Path, default=None)
     ap.add_argument("--weight-cache", type=Path, default=None)
     args, _unknown = ap.parse_known_args()
@@ -396,6 +397,10 @@ def main() -> None:
     # tile=16 with async dual-stream FAST8 FP8 overlaps cleanly with DiT at ~31.5 dB PSNR.
     auto_vae_tile = 16
 
+    short_side = min(width, height)
+    auto_reuse_kv = (short_side >= 480)
+    use_reuse_kv = (not args.no_reuse_last_step_kv) and (args.reuse_last_step_kv or auto_reuse_kv)
+    sink_chunk_num = args.h3_sink_chunk_num if args.h3_sink_chunk_num is not None else (0 if short_side >= 480 else 1)
     base_request: dict = {
         "prompt": base_prompt,
         "width": width,
@@ -412,9 +417,10 @@ def main() -> None:
         "attention_backend": args.h3_attention,
         "qwen_weight_loading": "mmap",
         "video_vae_tile_size": auto_vae_tile,
-        "reuse_last_step_kv": bool(args.reuse_last_step_kv and not args.no_reuse_last_step_kv),
+        "reuse_last_step_kv": bool(use_reuse_kv),
+        "sink_chunk_num": int(sink_chunk_num),
         "dit_weight_cache_mib": 12288,
-        "dit_weight_cache_reserve_mib": 7680,
+        "dit_weight_cache_reserve_mib": 5632,
         "mlp_chunk_rows": 1024,
         "force_vae": use_vae,
         "driving_audio": True,

@@ -1514,12 +1514,12 @@ void H3Transformer::KVCache::keep_audio_slice(const std::string& src_key, const 
         const size_t row_bytes = size_t(audio_rows) * 128 * elem_bytes;
         const size_t src_pitch = size_t(total_len) * 128 * elem_bytes;
         const size_t src_off = size_t(video_rows) * 128 * elem_bytes;
-        const auto st1 = cudaMemcpy2D(dst.key.data(), row_bytes,
+        const auto st1 = cudaMemcpy2DAsync(dst.key.data(), row_bytes,
             static_cast<const uint8_t*>(src.key.data()) + src_off, src_pitch,
-            row_bytes, 56, cudaMemcpyDeviceToDevice);
-        const auto st2 = cudaMemcpy2D(dst.value.data(), row_bytes,
+            row_bytes, 56, cudaMemcpyDeviceToDevice, nullptr);
+        const auto st2 = cudaMemcpy2DAsync(dst.value.data(), row_bytes,
             static_cast<const uint8_t*>(src.value.data()) + src_off, src_pitch,
-            row_bytes, 56, cudaMemcpyDeviceToDevice);
+            row_bytes, 56, cudaMemcpyDeviceToDevice, nullptr);
         if (st1 != cudaSuccess || st2 != cudaSuccess)
             throw std::runtime_error("KV cache audio slice copy failed");
         blocks[b].erase(it);

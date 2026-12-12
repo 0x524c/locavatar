@@ -82,6 +82,28 @@ __global__ void merge_bf16(const __nv_bfloat16* input, __nv_bfloat16* output, in
  const int column = index % (heads * dim), row = index / (heads * dim);
  output[index] = input[(int64_t(column / dim) * tokens + row) * dim + column % dim];
 }
+__global__ void merge_bf16_vec8(const uint4* __restrict__ input, uint4* __restrict__ output,
+                                int64_t count8, int tokens, int dim8, int heads) {
+ const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+ if (idx >= count8) return;
+ const int row_w = heads * dim8;
+ const int row = static_cast<int>(idx / row_w);
+ const int col = static_cast<int>(idx - int64_t(row) * row_w);
+ const int h = col / dim8;
+ const int d = col - h * dim8;
+ output[idx] = input[(int64_t(h) * tokens + row) * dim8 + d];
+}
+static inline void launch_merge_bf16(const void* src, void* dst, int64_t numel,
+                                     int tokens, int dim, int heads, cudaStream_t stream = nullptr) {
+ if ((dim & 7) == 0) {
+  const int64_t c8 = numel >> 3;
+  merge_bf16_vec8<<<(c8 + 255) / 256, 256, 0, stream>>>(
+      static_cast<const uint4*>(src), static_cast<uint4*>(dst), c8, tokens, dim >> 3, heads);
+ } else {
+  merge_bf16<<<(numel + 255) / 256, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), numel, tokens, dim, heads);
+ }
+}
 Tensor flash_attention_bf16_core(const Tensor&q,const Tensor&k,const Tensor&v, bool bf16_output = false) {
  const int h=q.size(0),t=q.size(1),d=q.size(2);
  flash_scratch.ensure(h, t, d);
@@ -366,9 +388,7 @@ Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const T
  check(cudaGetLastError());
  ++calls;
  Tensor& out = s.out_bf16;
- merge_bf16<<<(out.numel() + 255) / 256, 256>>>(
-     static_cast<const __nv_bfloat16*>(s.ob.data()),
-     static_cast<__nv_bfloat16*>(out.data()), out.numel(), nq, d, h);
+ launch_merge_bf16(s.ob.data(), out.data(), out.numel(), nq, d, h);
  check(cudaGetLastError());
  return out;
 }
@@ -524,9 +544,7 @@ Tensor sage_attention_rect_cached_populate_bf16(int block_index, uint64_t key_ha
  c.padded_nk = padded;
  ++calls;
  Tensor& out = s.out_bf16;
- merge_bf16<<<(out.numel() + 255) / 256, 256>>>(
-     static_cast<const __nv_bfloat16*>(s.ob.data()),
-     static_cast<__nv_bfloat16*>(out.data()), out.numel(), nq, d, h);
+ launch_merge_bf16(s.ob.data(), out.data(), out.numel(), nq, d, h);
  check(cudaGetLastError());
  return out;
 }
@@ -571,9 +589,7 @@ Tensor sage_attention_rect_cached_hit_bf16(int block_index, const Tensor& q,
  check(cudaGetLastError());
  ++calls;
  Tensor& out = s.out_bf16;
- merge_bf16<<<(out.numel() + 255) / 256, 256>>>(
-     static_cast<const __nv_bfloat16*>(s.ob.data()),
-     static_cast<__nv_bfloat16*>(out.data()), out.numel(), nq, d, h);
+ launch_merge_bf16(s.ob.data(), out.data(), out.numel(), nq, d, h);
  check(cudaGetLastError());
  return out;
 }

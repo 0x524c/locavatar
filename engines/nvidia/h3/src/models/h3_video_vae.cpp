@@ -759,7 +759,9 @@ Tensor H3VideoVAE::decode_tiled_chunk_gpu(const Tensor& latents_gpu) {
     }
     struct Axis { std::vector<int> starts, lengths, overlaps; };
     const int tile_size = decode_tile_size_;
-    const int tile_overlap = tile_size / 4;
+    // 2 latent pixels = 32 px linear feather blend: eliminates seams while avoiding
+    // pathological tile count jumps (e.g. 480x864 latent 54x30: 15 tiles -> 8 tiles, -47% VAE work).
+    const int tile_overlap = std::max(2, tile_size / 8);
     auto split = [tile_size, tile_overlap](int length) {
         Axis axis;
         if (length <= tile_size) { axis.starts = {0}; axis.lengths = {length}; return axis; }
@@ -818,7 +820,9 @@ Tensor H3VideoVAE::decode_tiled_chunk(const Tensor& latents) {
         throw std::invalid_argument("VAE tiled decode expects CPU [T,H,W,24]");
     struct Axis { std::vector<int> starts, lengths, overlaps; };
     const int tile_size = decode_tile_size_;
-    const int tile_overlap = tile_size / 4;
+    // 2 latent pixels = 32 px linear feather blend: eliminates seams while avoiding
+    // pathological tile count jumps (e.g. 480x864 latent 54x30: 15 tiles -> 8 tiles, -47% VAE work).
+    const int tile_overlap = std::max(2, tile_size / 8);
     auto split = [tile_size, tile_overlap](int length) {
         Axis axis;
         if (length <= tile_size) { axis.starts = {0}; axis.lengths = {length}; return axis; }
