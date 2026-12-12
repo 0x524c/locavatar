@@ -513,15 +513,19 @@ struct PersistentEngine {
 
     // Session-level portrait/prompt condition cache (avoids re-running Qwen3-VL-32B &
     // Condition VideoVAE on every live-avatar reply turn when portrait+prompt are unchanged).
+    struct MotionSegment {
+        int end_frame = INT32_MAX;
+        Tensor refined;
+        std::vector<int> tags;
+    };
     std::string cached_session_key;
     Tensor cached_ref_img_latent;
     Tensor cached_ref_aud_latent;
     int cached_ref_img_h = 0;
     int cached_ref_img_w = 0;
     Tensor cached_global_refined;
-    Tensor cached_motion_refined;
     std::vector<int> cached_global_tags;
-    std::vector<int> cached_motion_tags;
+    std::vector<MotionSegment> cached_motion_segments;
 
     void clear_session_cache() {
         cached_session_key.clear();
@@ -530,9 +534,8 @@ struct PersistentEngine {
         cached_ref_img_h = 0;
         cached_ref_img_w = 0;
         cached_global_refined = Tensor();
-        cached_motion_refined = Tensor();
         cached_global_tags.clear();
-        cached_motion_tags.clear();
+        cached_motion_segments.clear();
     }
 
     bool try_load_condition_disk(const std::string& cache_dir, const std::string& key) {
@@ -541,22 +544,48 @@ struct PersistentEngine {
         if (!std::filesystem::is_regular_file(path)) return false;
         std::ifstream f(path, std::ios::binary);
         char magic[8] = {};
-        if (!f.read(magic, 8) || std::memcmp(magic, "H3CD0001", 8) != 0) return false;
+        if (!f.read(magic, 8)) return false;
+        const bool is_v1 = (std::memcmp(magic, "H3CD0001", 8) == 0);
+        const bool is_v2 = (std::memcmp(magic, "H3CD0002", 8) == 0);
+        if (!is_v1 && !is_v2) return false;
         int32_t rh = 0, rw = 0;
         if (!f.read(reinterpret_cast<char*>(&rh), sizeof(rh)) ||
             !f.read(reinterpret_cast<char*>(&rw), sizeof(rw))) return false;
-        Tensor r_img, r_aud, g_ref, m_ref;
+        Tensor r_img, r_aud, g_ref;
         if (!read_tensor_bin(f, r_img, Backend::CUDA) ||
             !read_tensor_bin(f, r_aud, Backend::CUDA) ||
-            !read_tensor_bin(f, g_ref, Backend::CUDA) ||
-            !read_tensor_bin(f, m_ref, Backend::CUDA)) return false;
-        int32_t ng = 0, nm = 0;
-        if (!f.read(reinterpret_cast<char*>(&ng), sizeof(ng)) || ng <= 0 || ng > 16384) return false;
-        std::vector<int> gtags(ng);
-        if (!f.read(reinterpret_cast<char*>(gtags.data()), size_t(ng) * sizeof(int))) return false;
-        if (!f.read(reinterpret_cast<char*>(&nm), sizeof(nm)) || nm < 0 || nm > 16384) return false;
-        std::vector<int> mtags(nm);
-        if (nm > 0 && !f.read(reinterpret_cast<char*>(mtags.data()), size_t(nm) * sizeof(int))) return false;
+            !read_tensor_bin(f, g_ref, Backend::CUDA)) return false;
+        std::vector<int> gtags;
+        std::vector<MotionSegment> msegs;
+        if (is_v1) {
+            Tensor m_ref;
+            if (!read_tensor_bin(f, m_ref, Backend::CUDA)) return false;
+            int32_t ng = 0, nm = 0;
+            if (!f.read(reinterpret_cast<char*>(&ng), sizeof(ng)) || ng <= 0 || ng > 16384) return false;
+            gtags.resize(ng);
+            if (!f.read(reinterpret_cast<char*>(gtags.data()), size_t(ng) * sizeof(int))) return false;
+            if (!f.read(reinterpret_cast<char*>(&nm), sizeof(nm)) || nm < 0 || nm > 16384) return false;
+            std::vector<int> mtags(nm);
+            if (nm > 0 && !f.read(reinterpret_cast<char*>(mtags.data()), size_t(nm) * sizeof(int))) return false;
+            if (m_ref.data()) msegs.push_back({INT32_MAX, std::move(m_ref), std::move(mtags)});
+        } else {
+            int32_t ng = 0, nseg = 0;
+            if (!f.read(reinterpret_cast<char*>(&ng), sizeof(ng)) || ng <= 0 || ng > 16384) return false;
+            gtags.resize(ng);
+            if (!f.read(reinterpret_cast<char*>(gtags.data()), size_t(ng) * sizeof(int))) return false;
+            if (!f.read(reinterpret_cast<char*>(&nseg), sizeof(nseg)) || nseg < 0 || nseg > 256) return false;
+            msegs.reserve(nseg);
+            for (int32_t s = 0; s < nseg; ++s) {
+                int32_t ef = 0, nm = 0;
+                Tensor m_ref;
+                if (!f.read(reinterpret_cast<char*>(&ef), sizeof(ef)) ||
+                    !read_tensor_bin(f, m_ref, Backend::CUDA) ||
+                    !f.read(reinterpret_cast<char*>(&nm), sizeof(nm)) || nm < 0 || nm > 16384) return false;
+                std::vector<int> mtags(nm);
+                if (nm > 0 && !f.read(reinterpret_cast<char*>(mtags.data()), size_t(nm) * sizeof(int))) return false;
+                if (m_ref.data()) msegs.push_back({ef, std::move(m_ref), std::move(mtags)});
+            }
+        }
 
         cached_session_key = key;
         cached_ref_img_h = rh;
@@ -564,9 +593,8 @@ struct PersistentEngine {
         cached_ref_img_latent = std::move(r_img);
         cached_ref_aud_latent = std::move(r_aud);
         cached_global_refined = std::move(g_ref);
-        cached_motion_refined = std::move(m_ref);
         cached_global_tags = std::move(gtags);
-        cached_motion_tags = std::move(mtags);
+        cached_motion_segments = std::move(msegs);
         return true;
     }
 
@@ -578,20 +606,26 @@ struct PersistentEngine {
             const auto tmp_path = std::filesystem::path(cache_dir) / (key + ".h3cond.tmp");
             std::ofstream f(tmp_path, std::ios::binary);
             if (!f) return;
-            f.write("H3CD0001", 8);
+            f.write("H3CD0002", 8);
             const int32_t rh = cached_ref_img_h, rw = cached_ref_img_w;
             f.write(reinterpret_cast<const char*>(&rh), sizeof(rh));
             f.write(reinterpret_cast<const char*>(&rw), sizeof(rw));
             write_tensor_bin(f, cached_ref_img_latent);
             write_tensor_bin(f, cached_ref_aud_latent);
             write_tensor_bin(f, cached_global_refined);
-            write_tensor_bin(f, cached_motion_refined);
             const int32_t ng = static_cast<int32_t>(cached_global_tags.size());
             f.write(reinterpret_cast<const char*>(&ng), sizeof(ng));
             if (ng > 0) f.write(reinterpret_cast<const char*>(cached_global_tags.data()), size_t(ng) * sizeof(int));
-            const int32_t nm = static_cast<int32_t>(cached_motion_tags.size());
-            f.write(reinterpret_cast<const char*>(&nm), sizeof(nm));
-            if (nm > 0) f.write(reinterpret_cast<const char*>(cached_motion_tags.data()), size_t(nm) * sizeof(int));
+            const int32_t nseg = static_cast<int32_t>(cached_motion_segments.size());
+            f.write(reinterpret_cast<const char*>(&nseg), sizeof(nseg));
+            for (const auto& seg : cached_motion_segments) {
+                const int32_t ef = seg.end_frame;
+                f.write(reinterpret_cast<const char*>(&ef), sizeof(ef));
+                write_tensor_bin(f, seg.refined);
+                const int32_t nm = static_cast<int32_t>(seg.tags.size());
+                f.write(reinterpret_cast<const char*>(&nm), sizeof(nm));
+                if (nm > 0) f.write(reinterpret_cast<const char*>(seg.tags.data()), size_t(nm) * sizeof(int));
+            }
             f.flush();
             if (f) {
                 f.close();
@@ -788,13 +822,12 @@ struct PersistentEngine {
         // 2. Encode global + motion text via Qwen3-VL + H3 token refiner
         const auto text_t0 = std::chrono::steady_clock::now();
         std::vector<int> global_tags;
-        std::vector<int> motion_tags;
-        Tensor global_refined, motion_refined;
+        Tensor global_refined;
+        std::vector<MotionSegment> motion_segments;
         if (cache_hit) {
             global_refined = cached_global_refined;
-            motion_refined = cached_motion_refined;
             global_tags = cached_global_tags;
-            motion_tags = cached_motion_tags;
+            motion_segments = cached_motion_segments;
         } else {
             std::vector<H3TextEncoder::VisualInput> visual_inputs;
             Tensor qwen_positions;
@@ -823,11 +856,28 @@ struct PersistentEngine {
                 encoder.set_weight_loading(req.value("qwen_weight_loading", std::string("mmap")));
                 auto g_emb = encoder.encode(global_ids, {}, visual_inputs, qwen_positions.data() ? &qwen_positions : nullptr);
                 global_refined = dit->refine_text(g_emb);
-                if (req.contains("motion_tokens")) {
+                if (req.contains("motion_segments") && req.at("motion_segments").is_array() &&
+                    !req.at("motion_segments").empty()) {
+                    for (const auto& seg_json : req.at("motion_segments")) {
+                        const auto m_ids = seg_json.at("tokens").get<std::vector<int>>();
+                        if (m_ids.empty()) continue;
+                        MotionSegment seg;
+                        seg.end_frame = seg_json.value("end_frame", INT32_MAX);
+                        seg.tags.assign(m_ids.size(), 1);
+                        auto m_emb = encoder.encode(m_ids);
+                        seg.refined = dit->refine_text(m_emb);
+                        motion_segments.push_back(std::move(seg));
+                    }
+                } else if (req.contains("motion_tokens")) {
                     const auto m_ids = req.at("motion_tokens").get<std::vector<int>>();
-                    motion_tags.assign(m_ids.size(), 1);
-                    auto m_emb = encoder.encode(m_ids);
-                    motion_refined = dit->refine_text(m_emb);
+                    if (!m_ids.empty()) {
+                        MotionSegment seg;
+                        seg.end_frame = INT32_MAX;
+                        seg.tags.assign(m_ids.size(), 1);
+                        auto m_emb = encoder.encode(m_ids);
+                        seg.refined = dit->refine_text(m_emb);
+                        motion_segments.push_back(std::move(seg));
+                    }
                 }
             }
             visual_inputs.clear();
@@ -839,9 +889,8 @@ struct PersistentEngine {
                 cached_ref_img_h = ref_img_h;
                 cached_ref_img_w = ref_img_w;
                 cached_global_refined = global_refined;
-                cached_motion_refined = motion_refined;
                 cached_global_tags = global_tags;
-                cached_motion_tags = motion_tags;
+                cached_motion_segments = motion_segments;
                 if (!condition_cache_dir.empty()) {
                     save_condition_disk(condition_cache_dir, session_key);
                     log_out << "Saved portrait/Qwen3-VL condition cache to disk: " << session_key << ".h3cond\n" << std::flush;
@@ -906,16 +955,24 @@ struct PersistentEngine {
         for (int i = 0; i < n_ref_a; ++i) ref_mods[n_ref_v + i] = 5; // timestep[1]=1.0, AUDIO_TAG=2
         dit->prefill_kv(ref_hidden, ref_ts, ref_mods, ref_pos, global_pos, kv_cache, "reference", {"global"}, true);
 
-        const bool has_motion_prompt = motion_refined.data() != nullptr;
-        Tensor motion_pos;
-        if (has_motion_prompt) {
-            const int nm = static_cast<int>(motion_refined.size(0));
-            motion_pos = Tensor({nm, 3}, DataType::FP32, Backend::CPU);
-            std::memset(motion_pos.data(), 0, motion_pos.size_bytes());
-            for (int i = 0; i < nm; ++i) static_cast<float*>(motion_pos.data())[i * 3] = float(20480 + i);
+        std::vector<std::string> motion_keys;
+        std::vector<Tensor> motion_pos_list;
+        if (!motion_segments.empty()) {
             auto fixed_pos = concat_positions_cpu({global_pos, ref_pos});
-            dit->prefill_kv(motion_refined, {1.0f}, motion_tags, motion_pos, fixed_pos,
-                            kv_cache, "prompt", {"global", "reference"}, true);
+            motion_keys.reserve(motion_segments.size());
+            motion_pos_list.reserve(motion_segments.size());
+            for (size_t s = 0; s < motion_segments.size(); ++s) {
+                const auto& seg = motion_segments[s];
+                const int nm = static_cast<int>(seg.refined.size(0));
+                Tensor mpos({nm, 3}, DataType::FP32, Backend::CPU);
+                std::memset(mpos.data(), 0, mpos.size_bytes());
+                for (int i = 0; i < nm; ++i) static_cast<float*>(mpos.data())[i * 3] = float(20480 + i);
+                const std::string key = "prompt_" + std::to_string(s);
+                dit->prefill_kv(seg.refined, {1.0f}, seg.tags, mpos, fixed_pos,
+                                kv_cache, key, {"global", "reference"}, true);
+                motion_keys.push_back(key);
+                motion_pos_list.push_back(std::move(mpos));
+            }
         }
         cudaDeviceSynchronize();
         const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
@@ -987,9 +1044,57 @@ struct PersistentEngine {
         if (stream_chunks) async_writer = std::make_unique<AsyncChunkWriter>();
         const auto loop_t0 = std::chrono::steady_clock::now();
 
+        // Build official SenseNova-Realita StreamingPlan segment schedule & RoPE/sink policy.
+        std::vector<int> chunk_segment(num_chunks, 0);
+        std::vector<int> segment_starts;
+        if (!motion_segments.empty()) {
+            int pix = 0;
+            for (int c = 0; c < num_chunks; ++c) {
+                int seg_idx = static_cast<int>(motion_segments.size()) - 1;
+                for (size_t s = 0; s < motion_segments.size(); ++s) {
+                    if (pix <= motion_segments[s].end_frame) {
+                        seg_idx = static_cast<int>(s);
+                        break;
+                    }
+                }
+                chunk_segment[c] = seg_idx;
+                pix += specs[c].video_frames;
+            }
+            // Collect segment start chunk indices (matching StreamingPlan.segment_starts)
+            int cur_seg = -1;
+            for (int c = 0; c < num_chunks; ++c) {
+                if (chunk_segment[c] != cur_seg) {
+                    cur_seg = chunk_segment[c];
+                    while (static_cast<int>(segment_starts.size()) <= cur_seg)
+                        segment_starts.push_back(c);
+                }
+            }
+        }
+        if (segment_starts.empty()) segment_starts.push_back(0);
+        const bool has_multi_segment = segment_starts.size() > 1;
+
+        auto segment_sink_indices = [&](int seg) -> std::vector<int> {
+            std::vector<int> sinks;
+            if (seg <= 0) {
+                const int end = (segment_starts.size() > 1) ? segment_starts[1] : num_chunks;
+                for (int i = 0; i < std::min(sink_chunk_num, end); ++i) sinks.push_back(i);
+            } else {
+                const int start = segment_starts[std::min(seg, static_cast<int>(segment_starts.size()) - 1)];
+                for (int i = std::max(0, start - sink_chunk_num); i < start; ++i) sinks.push_back(i);
+            }
+            return sinks;
+        };
+
         auto rope_shift_for = [&](int chunk_idx, int current_idx) -> double {
-            if (chunk_idx < sink_chunk_num || current_idx <= max_rope_offset) return 0.0;
-            const double max_time = ftimes_all[specs[max_rope_offset].frame_start];
+            const int seg = chunk_segment[current_idx];
+            const auto sinks = segment_sink_indices(seg);
+            const int seg_start = segment_starts[std::min(seg, static_cast<int>(segment_starts.size()) - 1)];
+            const int origin = sinks.empty() ? seg_start : sinks.front();
+            const double segment_shift = ftimes_all[specs[0].frame_start] - ftimes_all[specs[origin].frame_start];
+            const bool in_sinks = std::find(sinks.begin(), sinks.end(), chunk_idx) != sinks.end();
+            if (in_sinks || (current_idx - origin) <= max_rope_offset) return segment_shift;
+            const int max_slot = std::min(num_chunks - 1, origin + max_rope_offset);
+            const double max_time = ftimes_all[specs[max_slot].frame_start] + segment_shift;
             const double cur_time = ftimes_all[specs[current_idx].frame_start];
             return max_time - cur_time;
         };
@@ -999,12 +1104,19 @@ struct PersistentEngine {
             const auto& sp = specs[c];
             const int clt = sp.frame_end - sp.frame_start;
             const int cat = sp.audio_end - sp.audio_start;
+            const int seg = chunk_segment[c];
+            const int seg_start = segment_starts[std::min(seg, static_cast<int>(segment_starts.size()) - 1)];
+            const auto sinks = segment_sink_indices(seg);
 
-            // Build history keys & positions per SenseNova-Realita policy
+            // Build history keys & positions per official SenseNova-Realita StreamingPlan policy:
+            // At a segment boundary (c == seg_start), attend ONLY to the boundary sink chunk(s)
+            // so the new segment cleanly initiates its own dialogue and action.
             std::set<int> full_hist, aud_hist;
-            for (int i = 0; i < std::min(c, sink_chunk_num); ++i) full_hist.insert(i);
-            for (int i = std::max(0, c - latest_chunk_num + 1); i < c; ++i) full_hist.insert(i);
-            for (int i = std::max(0, c - audio_latest_chunk_num + 1); i < c; ++i) aud_hist.insert(i);
+            for (int i : sinks) if (i < c) full_hist.insert(i);
+            if (c != seg_start) {
+                for (int i = std::max(0, c - latest_chunk_num + 1); i < c; ++i) full_hist.insert(i);
+                for (int i = std::max(0, c - audio_latest_chunk_num + 1); i < c; ++i) aud_hist.insert(i);
+            }
             std::set<int> union_hist = full_hist;
             union_hist.insert(aud_hist.begin(), aud_hist.end());
 
@@ -1012,9 +1124,9 @@ struct PersistentEngine {
             std::vector<Tensor> clean_pos_parts = {global_pos, ref_pos};
             std::vector<std::string> noisy_keys = {"global", "reference"};
             std::vector<Tensor> noisy_pos_parts = {global_pos, ref_pos};
-            if (has_motion_prompt) {
-                noisy_keys.push_back("prompt");
-                noisy_pos_parts.push_back(motion_pos);
+            if (!motion_segments.empty()) {
+                noisy_keys.push_back(motion_keys[seg]);
+                noisy_pos_parts.push_back(motion_pos_list[seg]);
             }
             for (int h : union_hist) {
                 const bool is_full = full_hist.contains(h);
@@ -1052,7 +1164,9 @@ struct PersistentEngine {
 
             // Denoise this 17-frame chunk
             const auto d_t0 = std::chrono::steady_clock::now();
-            const bool can_persist_roped = (num_chunks <= max_rope_offset + 1) || (c == 0);
+            // When multiple segments exist, segment_shift changes across segment boundaries so
+            // stored KVs must stay un-RoPEd and be rotated dynamically per chunk.
+            const bool can_persist_roped = !has_multi_segment && ((num_chunks <= max_rope_offset + 1) || (c == 0));
             Tensor dev_v = cv.to_cuda(), dev_a = ca.to_cuda();
             for (int s = 0; s < steps; ++s) {
                 dit->capture_dwd_features(use_dwd && s == steps - 1);
@@ -1088,10 +1202,14 @@ struct PersistentEngine {
                                           kv_cache, "chunk_" + std::to_string(c), clean_keys,
                                           true, true, can_persist_roped);
                 }
-                // Prune expired chunks for c + 1
+                // Prune expired chunks for c + 1 (preserving upcoming segment boundary sinks)
                 const int nxt = c + 1;
+                const int nxt_seg = chunk_segment[nxt];
                 std::set<int> keep_full, keep_aud;
-                for (int i = 0; i < std::min(nxt, sink_chunk_num); ++i) keep_full.insert(i);
+                for (int i : segment_sink_indices(nxt_seg)) if (i < nxt) keep_full.insert(i);
+                if (nxt_seg + 1 < static_cast<int>(segment_starts.size())) {
+                    for (int i : segment_sink_indices(nxt_seg + 1)) if (i < nxt) keep_full.insert(i);
+                }
                 for (int i = std::max(0, nxt - latest_chunk_num + 1); i < nxt; ++i) keep_full.insert(i);
                 for (int i = std::max(0, nxt - audio_latest_chunk_num + 1); i < nxt; ++i)
                     if (!keep_full.contains(i)) keep_aud.insert(i);
