@@ -41,22 +41,23 @@ PCM_BYTES_PER_FRAME = PCM_SAMPLES_PER_FRAME * 4
 MAX_WINDOW_FRAMES = 12  # vidu_live.py enforces 0 < count <= 13
 
 # Official SenseNova-Realita structured [reference generation + audio reuse] prompt template.
-# Avoids negative trigger words (e.g. "no subtitles") that activate subtitle priors at CFG=1.
+# Follows MiniMax-H3 Never-list: never name subtitles/captions/overlays (even to forbid them)
+# and never force eye contact/blinks that conflict with veiled/occluded reference portraits.
 OFFICIAL_REFA2V_GLOBAL_PROMPT = """subject_definitions:
-<Picture 1> serves as the visual and shot-planning reference for [Shot 1], establishing a vertical close-up portrait of <Subject 1> facing the camera; it is not a literal video frame.
-<Subject 1> is defined as the person in <Picture 1>, maintaining identical facial features, hair, clothing, and indoor background.
+<Picture 1> serves as the visual and shot-planning reference for [Shot 1], establishing a candid unedited camera portrait of <Subject 1> facing the camera; it is not a literal video frame.
+<Subject 1> is defined as the person in <Picture 1>, strictly preserving identical facial features, hair, clothing, headwear, veils, glasses, accessories, and background.
 <Audio 1> is the complete source audio reused 1:1 as the target video's complete final audio track; it is a real human speaking clearly.
 
 summary:
-[reference generation + audio reuse] A vertical close-up frames <Subject 1> in the fixed composition, with <Picture 1> directing visual staging and composition while maintaining the unchanged 1:1 playback of <Audio 1>.
+[reference generation + audio reuse] An unedited raw camera portrait frames <Subject 1> in the exact fixed composition of <Picture 1> with a completely clear, unobstructed lower frame, maintaining unchanged 1:1 playback of <Audio 1>.
 
 retention_analysis:
-<Picture 1> (shot-planning reference for [Shot 1]): fully_preserved - the framing, subject placement, background and lighting remain consistent; it is not a literal frame.
-<Subject 1> (appears in [Shot 1]): fully_preserved - facial identity, hair, outfit and accessories remain consistent.
+<Picture 1> (shot-planning reference for [Shot 1]): fully_preserved - the framing, subject placement, clean unobstructed foreground and lower frame, background, and lighting remain strictly consistent; it is not a literal frame.
+<Subject 1> (appears in [Shot 1]): fully_preserved - facial identity, hair, outfit, headwear, veils, glasses, and any covering or accessory remain strictly intact.
 <Audio 1>: fully_copy - the entire source signal, including its layers, order, and timing, is the complete unchanged final track, with no sound added, removed, replaced, or redesigned.
 
 detailed_description:
-[Shot 1] Static Shot. A clean vertical close-up portrait from eye level. <Subject 1> faces the camera with relaxed posture, natural eye contact, subtle breathing, and natural blinks. The composition, lighting, and background from <Picture 1> remain steady and clean.
+[Shot 1] Static Shot. Unedited raw live camera feed directly from the lens at eye level, with a completely clear, unobstructed lower frame showing only <Subject 1>'s clothing cleanly. <Subject 1> faces the camera with relaxed posture, subtle natural breathing, and accurate lip-sync matching <Audio 1>, while strictly keeping every garment, headwear, veil, accessory, and background element from <Picture 1> completely intact.
 
 overall_soundscape:
 The complete synchronized target soundtrack is kept unchanged as the final audio track, preserving the entire original signal with no added, removed, or redesigned sound.
@@ -65,13 +66,15 @@ non_diegetic_music:
 N/A"""
 
 OFFICIAL_REFA2V_MOTION_PROMPT = (
-    "[Shot 1] Static Shot. A clean vertical close-up frames <Subject 1> facing the camera. "
-    "<Subject 1> maintains natural eye contact, subtle breathing, natural blinks, and accurate lip-sync matching <Audio 1>."
+    "[Shot 1] Static Shot. Unedited raw camera feed with a completely clear, unobstructed lower frame. "
+    "<Subject 1> stays in the exact pose and framing of <Picture 1>, strictly keeping all clothing, headwear, veils, and accessories intact, "
+    "with subtle breathing and accurate lip-sync matching <Audio 1>."
 )
 
 OFFICIAL_IDLE_MOTION_PROMPT = (
-    "[Shot 1] Static Shot. A clean vertical close-up frames <Subject 1> facing the camera in silence. "
-    "<Subject 1> stays calm and relaxed with a gently closed mouth, natural breathing, occasional blinks, and minimal head movement."
+    "[Shot 1] Static Shot. Unedited raw camera feed with a completely clear, unobstructed lower frame in silence. "
+    "<Subject 1> stays calm and relaxed in the exact pose of <Picture 1>, strictly keeping all headwear, veils, and accessories intact, "
+    "with a gently closed mouth, natural breathing, and minimal head movement."
 )
 
 
@@ -521,7 +524,7 @@ def main() -> None:
             req_id = int(req.get("id", 0))
             duration = float(req.get("duration", 2.0))
             quiet = bool(req.get("quiet", False))
-            seed = int(req.get("seed", 42))
+            seed = int(req.get("seed", 43))
             audio_path = Path(req["audio"]) if req.get("audio") else None
 
             target_frames = max(1, int(round(duration * FPS)))
