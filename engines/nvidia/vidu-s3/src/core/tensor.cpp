@@ -101,6 +101,27 @@ void CudaWeightSet::prefetch(int device) const {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+void CudaWeightSet::pin_to_device(int device) const {
+    for (const auto& [pointer, bytes] : weights_) {
+        if (auto weight = pointer.lock()) {
+            (void)cudaMemAdvise(weight.get(), bytes, cudaMemAdviseSetPreferredLocation, device);
+            (void)cudaMemAdvise(weight.get(), bytes, cudaMemAdviseSetAccessedBy, device);
+            const auto status = cudaMemPrefetchAsync(weight.get(), bytes, device, nullptr);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
+    }
+    const auto status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+size_t CudaWeightSet::total_bytes() const {
+    size_t total = 0;
+    for (const auto& [pointer, bytes] : weights_) {
+        if (!pointer.expired()) total += bytes;
+    }
+    return total;
+}
+
 void configure_cuda_memory_pool(size_t release_threshold_bytes) {
     if (release_threshold_bytes == 0) return;
     int count = 0;
