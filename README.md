@@ -206,12 +206,30 @@ MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
 
 ---
 
-## Licenses & Acknowledgements
+## Upstream Models & References
 
-LocAvatar integrates and builds upon the following upstream open-source models and libraries:
+LocAvatar builds on and draws inspiration from the following open-source models, inference engines, and quantization works:
 
-- **Vidu S3** ([shengshu-ai/Vidu-S3](https://github.com/shengshu-ai/Vidu-S3), [GensPI/Vidu-S3](https://huggingface.co/GensPI/Vidu-S3)): Governed by the [Vidu S3 Community Model License Agreement](LICENSE) (*"This product is based on Vidu S3"*).
-- **SenseNova-Realita V1.0 & MiniMax-H3** ([OpenSenseNova/SenseNova-Realita](https://github.com/OpenSenseNova/SenseNova-Realita), [sensenova/SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0), [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3)): SenseNova-Realita inference code is Apache-2.0; SenseNova-Realita V1.0, MiniMax-H3, [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE), and FastH3 (8L) model weights are governed by the [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE).
-- **Multimodal & Speech Components**: Qwen3-VL-32B (Apache-2.0), NanoVSR (MIT), SenseVoice-Small-INT8, MOSS-TTS-Nano-100M, Silero VAD (MIT), CUTLASS, FlashAttention, and SageAttention.
+| Category | Project / Model | Role in LocAvatar |
+| --- | --- | --- |
+| **Video Avatar Models** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
+| | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita) ([HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)) | 4-step causal streaming H3 avatar DiT (`locraftapp/h3-realtime`) |
+| | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) & [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | Base H3 architecture, 36L Video/Audio VAEs, and 2-step DWD adapter |
+| **Fast Video VAEs** | [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24-layer non-causal shifted-window H3 video decoder (`--vae sol24`) |
+| | [FastH3 (8L)](https://huggingface.co/locraftapp/h3-realtime) & [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8-layer streaming H3 decoder (`--vae fast8`) and Vidu S3 image encoder |
+| **Text & Speech Stack** | [Qwen3-VL-32B](https://huggingface.co/Qwen) & [T5Gemma-9B](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | Multimodal & text condition encoders (4-bit NVFP4 / INT4) |
+| | [MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M) | Local 48 kHz streaming TTS & zero-shot voice cloning |
+| | [SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) · [Silero VAD](https://github.com/snakers4/silero-vad) · [wav2vec2](https://huggingface.co/facebook/wav2vec2-base-960h) | Local bilingual ASR, voice activity detection, and speech features |
+| **Super-Resolution** | [NanoVSR](https://github.com/filippawlicki/nanovsr) | Real-time 2× / 4× GPU video super-resolution |
+| **Kernels & Quantization** | [CUTLASS](https://github.com/NVIDIA/cutlass) · [FlashAttention](https://github.com/Dao-AILab/flash-attention) · [SageAttention](https://github.com/thu-ml/SageAttention) | Blackwell NVFP4/MXFP8/FP8/INT8 Tensor Cores & quantized attention |
+| | [SVDQuant](https://github.com/mit-han-lab/nunchaku) · [MiniMini-H3-Ref2VA](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) | Low-rank rank-32 NVFP4/W4A8 quantization & 3-tier async DMA design |
 
-See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full legal notices and per-component license terms.
+---
+
+## License
+
+- **Vidu S3**: Governed by the [Vidu S3 Community Model License Agreement](LICENSE) (*"This product is based on Vidu S3"*).
+- **SenseNova-Realita V1.0, MiniMax-H3, Pi-H3, Sol-H3-VAE & FastH3**: Upstream inference code for SenseNova-Realita and Sol-H3-VAE is Apache-2.0; model weights are governed by the [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE).
+- **Other Components**: Qwen3-VL-32B (Apache-2.0), NanoVSR (MIT), Silero VAD (MIT), CUTLASS (BSD-3-Clause), FlashAttention (BSD-3-Clause), SageAttention (Apache-2.0).
+
+See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete legal notices and per-component license terms.

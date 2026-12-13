@@ -206,13 +206,31 @@ MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
 
 ---
 
-## 许可协议与致谢
+## 参考项目与上游模型
 
-LocAvatar 集成了以下上游开源模型与组件，请在使用与二次分发时遵守各自协议：
+LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化优化项目：
 
-- **Vidu S3**（[shengshu-ai/Vidu-S3](https://github.com/shengshu-ai/Vidu-S3)、[GensPI/Vidu-S3](https://huggingface.co/GensPI/Vidu-S3)）：遵循 [Vidu S3 Community Model License Agreement](LICENSE)（*“This product is based on Vidu S3.”*）。
-- **SenseNova-Realita V1.0 与 MiniMax-H3**（[OpenSenseNova/SenseNova-Realita](https://github.com/OpenSenseNova/SenseNova-Realita)、[sensenova/SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)、[MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3)）：SenseNova-Realita 推理代码为 Apache-2.0；SenseNova-Realita V1.0、MiniMax-H3、[Sol-H3-VAE（24L）](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) 及 FastH3（8L）模型权重均遵循 [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE)。
-- **多模态与语音组件**：Qwen3-VL-32B（Apache-2.0）、NanoVSR（MIT）、SenseVoice-Small-INT8、MOSS-TTS-Nano-100M、Silero VAD（MIT）、CUTLASS、FlashAttention 与 SageAttention。
+| 类别 | 项目 / 模型 | 在 LocAvatar 中的作用 |
+| --- | --- | --- |
+| **视频数字人底模** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
+| | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita)（[HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)） | 4 步因果流式 H3 实时数字人 DiT（`locraftapp/h3-realtime`） |
+| | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 与 [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | H3 基础架构、36L 视频/音频 VAE 及 2 步 DWD 加速适配器 |
+| **高速视频 VAE** | [Sol-H3-VAE（24L）](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24 层非因果移位窗口 H3 视频解码器（`--vae sol24`） |
+| | [FastH3（8L）](https://huggingface.co/locraftapp/h3-realtime) 与 [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8 层流式 H3 解码器（`--vae fast8`）与 Vidu S3 图像编码器 |
+| **多模态与语音链路** | [Qwen3-VL-32B](https://huggingface.co/Qwen) 与 [T5Gemma-9B](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | 多模态与文本条件编码器（4-bit NVFP4 / INT4） |
+| | [MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M) | 本地 48 kHz 流式语音合成与零样本声音克隆 |
+| | [SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) · [Silero VAD](https://github.com/snakers4/silero-vad) · [wav2vec2](https://huggingface.co/facebook/wav2vec2-base-960h) | 本地双语语音识别、端点检测与音频特征提取 |
+| **实时超分** | [NanoVSR](https://github.com/filippawlicki/nanovsr) | 实时 2× / 4× GPU 视频超分辨率 |
+| **算子与量化参考** | [CUTLASS](https://github.com/NVIDIA/cutlass) · [FlashAttention](https://github.com/Dao-AILab/flash-attention) · [SageAttention](https://github.com/thu-ml/SageAttention) | Blackwell NVFP4/MXFP8/FP8/INT8 Tensor Core 与量化注意力 |
+| | [SVDQuant](https://github.com/mit-han-lab/nunchaku) · [MiniMini-H3-Ref2VA](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) | rank-32 低秩旁路 NVFP4/W4A8 量化与三级锁页内存异步 DMA 架构 |
+
+---
+
+## 许可协议
+
+- **Vidu S3**：遵循 [Vidu S3 Community Model License Agreement](LICENSE)（*“This product is based on Vidu S3.”*）。
+- **SenseNova-Realita V1.0、MiniMax-H3、Pi-H3、Sol-H3-VAE 与 FastH3**：SenseNova-Realita 与 Sol-H3-VAE 上游代码遵循 Apache-2.0，相关模型权重均遵循 [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE)。
+- **其余组件**：Qwen3-VL-32B（Apache-2.0）、NanoVSR（MIT）、Silero VAD（MIT）、CUTLASS（BSD-3-Clause）、FlashAttention（BSD-3-Clause）、SageAttention（Apache-2.0）。
 
 完整声明与逐组件条款请参阅 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
