@@ -22,7 +22,7 @@ For redistribution of T5Gemma or a covered derivative, see the [Gemma distributi
 
 ## SenseNova-Realita V1.0 (MiniMax H3) model components
 
-Model weights are downloaded separately from [`locraftapp/SenseNova-Realita-V1.0-Comfyui`](https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui).
+Model weights are downloaded separately from [`locraftapp/h3-realtime`](https://huggingface.co/locraftapp/h3-realtime).
 
 | Component | Source and terms |
 | --- | --- |

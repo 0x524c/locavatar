@@ -7,12 +7,25 @@
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
-[![Realita H3](https://img.shields.io/badge/HF-SenseNova--Realita--V1.0--Comfyui-purple.svg)](https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui)
+[![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
 </div>
+
+<!-- GITHUB_INLINE_VIDEO: Drag char01_realita_h3_en_480x2_ui.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4">
+    <img src="docs/images/char01-ui-en.jpg" alt="Play the SenseNova-Realita H3 Full Web UI Demo (EN, 480x2)" width="880" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4"><strong>▶ Watch Live Web UI Dialogue Demo (480×2 → 960×1280, 36 s)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://files.locraft.app/locavatar/demo-en.mp4"><strong>▶ Watch Vidu S3 Portrait Demo (26 s)</strong></a>
+</p>
 
 ---
 
@@ -27,36 +40,19 @@
 
 ---
 
-## Live Demos & 3-Engine Comparison
-
-### 1. Three-Engine Side-by-Side Comparison (`480×2` → `960×1280`, 36 s Live Dialogue)
+## Three-Engine Side-by-Side Comparison (`480×2` → `960×1280`)
 
 Same anime portrait (`locavatar-char-01`, 3:4), identical 3-turn local MOSS-TTS 48 kHz voice dialogue, comparing **Vidu S3** vs **SenseNova-Realita H3 (Sol-24L VAE)** vs **Original H3 (Pi-H3 1.5 2-step DWD)** on RTX 5090:
 
 <!-- GITHUB_INLINE_VIDEO: Drag char01_compare_3in1_en_480x2.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
 <p align="center">
-  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_compare_3in1_en_480x2.mp4">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_en_480x2.mp4">
     <img src="docs/images/char01-compare-en.jpg" alt="Play the 3-Engine Side-by-Side Comparison (EN, 480x2)" width="900" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_compare_3in1_en_480x2.mp4"><strong>▶ Watch 3-Engine Comparison Video (1080p, 36 s)</strong></a>
-</p>
-
-### 2. Full LocAvatar Web UI Dialogue Showcase (`480×2` → `960×1280`)
-
-<!-- GITHUB_INLINE_VIDEO: Drag char01_realita_h3_en_480x2_ui.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
-<p align="center">
-  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4">
-    <img src="docs/images/char01-ui-en.jpg" alt="Play the SenseNova-Realita H3 Full Web UI Demo (EN, 480x2)" width="880" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4"><strong>▶ Watch SenseNova-Realita H3 Web UI Demo (36 s)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://files.locraft.app/locavatar/demo-en.mp4"><strong>▶ Watch Vidu S3 Portrait Demo (26 s)</strong></a>
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_en_480x2.mp4"><strong>▶ Watch 3-Engine Comparison Video (1080p, 36 s)</strong></a>
 </p>
 
 ---
@@ -145,9 +141,9 @@ See [docs/VIDU_S3.md](docs/VIDU_S3.md) for RTX 4090, Blackwell NVFP4, and multi-
 <summary><strong>Quick Start — SenseNova-Realita V1.0 H3 (Download, Build &amp; Run)</strong></summary>
 
 ```bash
-# 1. Download SenseNova-Realita H3 bundle (skips legacy 25.3 GiB INT8 Qwen3-VL; uses 15.3 GiB 4-bit NVFP4)
-huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
-  --local-dir models/SenseNova-Realita-V1.0-Comfyui \
+# 1. Download H3 Realtime bundle (SenseNova-Realita V1.0 + Original H3 Pi2 DWD; skips legacy 25.3 GiB INT8 Qwen3-VL)
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime \
   --exclude "text_encoders/*int8_convrot*"
 
 # 2. Build standalone H3 engine (no LibTorch required; cuda_arch=89 for RTX 4090, 120 for RTX 5090)
@@ -157,7 +153,7 @@ cmake --build build-sm120-h3 --target h3_stream_daemon h3_generate h3_decode -j 
 
 # 3. Run streaming RefA2V (pick --vae fast8 for max FPS or --vae sol24 for 24L 36L-class sharpness)
 .venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
-  --models models/SenseNova-Realita-V1.0-Comfyui --mode streaming --variant nvfp4-auto \
+  --models models/h3-realtime --mode streaming --variant nvfp4-auto \
   --vae sol24 --force-vae --schedule euler --sampler renoise --steps 4 --video-shift 5.0 \
   --image assets/demo/avatar_example_image.png --driving-audio assets/demo/avatar_example_audio.wav \
   --prompt "<Picture 1> Fixed tripod close-up portrait speaking naturally to the camera, no subtitles." \
@@ -182,7 +178,7 @@ ENGINE="$PWD/build-sm120/bin/vidu_generate" MODELS="$PWD/models/avatar-mini-int4
 
 # Or launch with SenseNova-Realita H3 (switchable in UI when both binaries & models are present):
 ENGINE="$PWD/build-sm120-h3/bin/h3_stream_daemon" \
-H3_MODELS="$PWD/models/SenseNova-Realita-V1.0-Comfyui" \
+H3_MODELS="$PWD/models/h3-realtime" \
 MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
   apps/web/run-h3-demo.sh --host 0.0.0.0 --port 8894
 ```

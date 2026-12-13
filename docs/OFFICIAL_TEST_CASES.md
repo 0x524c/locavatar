@@ -84,7 +84,7 @@
 ### 1. 下载 4090/5090 共用 H3 精简模型包（43.39 GiB）
 
 ```bash
-huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
+huggingface-cli download locraftapp/h3-realtime \
   --local-dir ./SenseNova-Realita-V1.0-Comfyui
 ```
 

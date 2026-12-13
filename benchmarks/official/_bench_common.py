@@ -54,20 +54,25 @@ def default_h3_models() -> Path:
     env = os.environ.get("LOCAVATAR_H3_MODELS")
     if env:
         return Path(env).expanduser().resolve()
-    return (REPO_ROOT.parent / "models" / "SenseNova-Realita-V1.0-Comfyui").resolve()
+    for name in ("h3-realtime", "SenseNova-Realita-V1.0-Comfyui"):
+        cand = (REPO_ROOT.parent / "models" / name).resolve()
+        if cand.is_dir():
+            return cand
+    return (REPO_ROOT.parent / "models" / "h3-realtime").resolve()
 
 
 def default_orig_h3_dit() -> Path:
     env = os.environ.get("LOCAVATAR_ORIG_H3_DIT")
     if env:
         return Path(env).expanduser().resolve()
-    return (
-        REPO_ROOT.parent
-        / "models"
-        / "MiniMax-H3"
-        / "diffusion_models"
-        / "minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors"
-    ).resolve()
+    fname = "minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors"
+    for cand in (
+        default_h3_models() / "diffusion_models" / fname,
+        REPO_ROOT.parent / "models" / "MiniMax-H3" / "diffusion_models" / fname,
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    return (default_h3_models() / "diffusion_models" / fname).resolve()
 
 
 def detect_gpu_info(device_idx: int = 0) -> dict:

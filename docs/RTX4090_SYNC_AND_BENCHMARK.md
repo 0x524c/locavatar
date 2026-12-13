@@ -80,10 +80,11 @@ cmake --build build-sm89 --target vidu_generate vidu_validate -j "$(nproc)"
 ```text
 ../models/
 ├── avatar-mini-int4/                                     # Vidu S3 (locraftapp/vidu-s3-avatar-mini-int4)
-├── SenseNova-Realita-V1.0-Comfyui/                       # Realita H3 (locraftapp/SenseNova-Realita-V1.0-Comfyui)
+├── h3-realtime/                                            # H3 Realtime (locraftapp/h3-realtime；旧目录 SenseNova-Realita-V1.0-Comfyui 自动兼容)
 │   ├── diffusion_models/
-│   │   ├── minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors
-│   │   └── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # [RTX 4090 必选]
+│   │   ├── minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors  # [RTX 5090 推荐，SM89 原生回退]
+│   │   ├── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # [RTX 4090 必选]
+│   │   └── minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors         # [原版 H3 + Pi-H3 1.5 2-step DWD，已内置]
 │   ├── text_encoders/
 │   │   ├── qwen3vl_32b_minimax_h3_int8_convrot.safetensors
 │   │   └── qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors                   # [推荐，4090 原生支持]

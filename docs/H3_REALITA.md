@@ -33,28 +33,29 @@ LocAvatar natively integrates **SenseNova-Realita V1.0** (MiniMax-H3 architectur
 - **Build tools**: CMake `3.25+`, Ninja, C++20 compiler, `libssl-dev`, `ffmpeg` / `ffprobe`
 - **Python**: `3.10+` with `numpy`, `pillow`, `tokenizers` (plus `torch` for GPU NanoVSR 2× upscaling, and `apps/web/server/vidu_live_requirements.txt` for the Web Demo)
 
-### Download Model Bundle (`locraftapp/SenseNova-Realita-V1.0-Comfyui`)
+### Download Model Bundle (`locraftapp/h3-realtime`)
 
 ```bash
 # Recommended fast download (skips legacy 25.3 GiB INT8 Qwen3-VL, uses 15.3 GiB 4-bit NVFP4 Qwen3-VL)
-huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
-  --local-dir models/SenseNova-Realita-V1.0-Comfyui \
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime \
   --exclude "text_encoders/*int8_convrot*"
 
 # Full bundle (includes legacy INT8 Qwen3-VL)
-huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
-  --local-dir models/SenseNova-Realita-V1.0-Comfyui
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime
 ```
 
 Expected layout (override default root with `--models` or `LOCAVATAR_H3_MODELS`):
 
 ```text
-models/SenseNova-Realita-V1.0-Comfyui/
+models/h3-realtime/
 ├── diffusion_models/
-│   ├── minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors  # 11.5 GiB (RTX 5090 default; SM89 fallback supported)
-│   └── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # 11.7 GiB (RTX 4090 default, nvfp4-base)
+│   ├── minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors  # 11.95 GiB (RTX 5090 default; SM89 fallback supported)
+│   ├── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # 11.67 GiB (RTX 4090 default, nvfp4-base)
+│   └── minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors         # 12.27 GiB (Original MiniMax-H3 + Pi-H3 1.5 2-step DWD)
 ├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors                   # 15.3 GiB (4-bit NVFP4, 4090 & 5090)
+│   └── qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors                   # 15.33 GiB (4-bit NVFP4, 4090 & 5090)
 ├── tokenizer/
 │   └── tokenizer.json
 ├── vae/
@@ -70,7 +71,7 @@ Inspect resolved bundle paths at any time:
 
 ```bash
 .venv/bin/python engines/nvidia/h3/scripts/h3_bundle.py \
-  --models models/SenseNova-Realita-V1.0-Comfyui --variant nvfp4-auto --vae sol24 --inspect
+  --models models/h3-realtime --variant nvfp4-auto --vae sol24 --inspect
 ```
 
 ---
@@ -102,7 +103,7 @@ All binaries are written to `"$build/bin/"`.
 ```bash
 # Default FAST8 VAE (highest FPS) or pass --vae sol24 for 24L Sol-H3-VAE (36L-class sharpness)
 .venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
-  --models models/SenseNova-Realita-V1.0-Comfyui \
+  --models models/h3-realtime \
   --mode streaming \
   --variant nvfp4-auto \
   --vae sol24 --force-vae \
@@ -118,7 +119,7 @@ All binaries are written to `"$build/bin/"`.
 
 ```bash
 .venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
-  --models models/SenseNova-Realita-V1.0-Comfyui \
+  --models models/h3-realtime \
   --mode streaming \
   --variant nvfp4-auto \
   --vae sol24 --force-vae \
@@ -146,7 +147,7 @@ export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import glob, site; print(":".join
   --h3-engine build-sm120-h3/bin/h3_stream_daemon \
   --engine-type h3 \
   --models models/avatar-mini-int4 \
-  --h3-models models/SenseNova-Realita-V1.0-Comfyui \
+  --h3-models models/h3-realtime \
   --h3-variant nvfp4-auto \
   --image assets/demo/avatar_example_image.png \
   --work runs/web-live \
