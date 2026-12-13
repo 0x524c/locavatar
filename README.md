@@ -6,10 +6,9 @@
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
-[![Windows](https://img.shields.io/badge/Windows-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
-[![macOS](https://img.shields.io/badge/macOS-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
-[![Models](https://img.shields.io/badge/HuggingFace-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](LICENSE)
+[![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
+[![Realita H3](https://img.shields.io/badge/HF-SenseNova--Realita--V1.0--Comfyui-purple.svg)](https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui)
+[![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -19,85 +18,176 @@
 
 ## Why LocAvatar?
 
-Running interactive, lip-synced video avatars typically depends on cloud GPU clusters, incurring high streaming costs, unpredictable network latency, and privacy concerns. **LocAvatar** brings the entire real-time voice-to-video avatar stack onto a single local GPU:
+**LocAvatar** brings the entire real-time voice-to-video interactive avatar stack onto a **single local NVIDIA GPU** — with native C++20/CUDA engines for both **Vidu S3** and **SenseNova-Realita V1.0 (MiniMax-H3)**:
 
-- **100% Local & Privacy-Preserving**: Speech detection (Silero VAD), speech recognition (SenseVoice-Small-INT8), speech synthesis (MOSS-TTS-Nano-100M), video generation (Vidu S3 Avatar Mini INT4), and 2×/4× super-resolution (NanoVSR) all run locally.
-- **Above Real-Time Generation**: Native C++20/CUDA inference reaches **40.66 fps** (1.69× real time) at **768×1280** (`384×640` base + 2× NanoVSR) on RTX 5090, and **24.39 fps** at **576×960** (`288×480` base + 2× NanoVSR) on RTX 4090.
-- **Custom Portraits & Any Aspect Ratio**: Upload any portrait image, pick a short-side resolution (`288×2` up to `768`), and automatically fit to the engine's 32-pixel grid via center crop or mirrored blurred padding.
-- **Flexible Dialogue**: Works out of the box with zero-config built-in replies, or connect multiple OpenAI-compatible Chat Completions LLMs directly from the Web UI.
+- **100% Local & Privacy-Preserving**: Silero VAD, SenseVoice-Small-INT8 (ASR), MOSS-TTS-Nano-100M (TTS + zero-shot voice cloning), video generation (**Vidu S3** or **SenseNova-Realita H3**), and 2×/4× **NanoVSR** super-resolution all run locally.
+- **Above Real-Time Generation**: Up to **40.66 fps** (`384×2 → 768×1280`) and **29.7 fps** (`480×2 → 960×1280` streaming) with Vidu S3, and **29.0 fps** (`480×640` 1×) / **27.6 fps** (`384` Sol-24L VAE) with SenseNova-Realita H3 on a single RTX 5090; **24.7–27.2 fps** on RTX 4090.
+- **Dual-Engine Flexibility**: Switch live between **Vidu S3** (ultra-sharp 2-stage Backbone+Refiner) and **SenseNova-Realita H3** (17-frame causal KV-cache streaming, RefA2V & RefA2VA, FAST8 / 24L Sol-H3 / Full 36L Video VAEs).
+- **Custom Portraits & OpenAI-Compatible LLMs**: Upload any portrait ratio (`288×2` up to `768`), chat out of the box or connect any local/cloud OpenAI-compatible LLM.
 
 ---
 
-## Live Demo
+## Live Demos & 3-Engine Comparison
 
+### 1. Three-Engine Side-by-Side Comparison (`480×2` → `960×1280`, 36 s Live Dialogue)
+
+Same anime portrait (`locavatar-char-01`, 3:4), identical 3-turn local MOSS-TTS 48 kHz voice dialogue, comparing **Vidu S3** vs **SenseNova-Realita H3 (Sol-24L VAE)** vs **Original H3 (Pi-H3 1.5 2-step DWD)** on RTX 5090:
+
+<!-- GITHUB_INLINE_VIDEO: Drag char01_compare_3in1_en_480x2.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
 <p align="center">
-  <a href="https://files.locraft.app/locavatar/demo-en.mp4">
-    <img src="docs/images/demo-en.png" alt="Play the English LocAvatar demo" width="880" />
+  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_compare_3in1_en_480x2.mp4">
+    <img src="docs/images/char01-compare-en.jpg" alt="Play the 3-Engine Side-by-Side Comparison (EN, 480x2)" width="900" />
   </a>
 </p>
 
-[▶ Play the English demo (26 s)](https://files.locraft.app/locavatar/demo-en.mp4)
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_compare_3in1_en_480x2.mp4"><strong>▶ Watch 3-Engine Comparison Video (1080p, 36 s)</strong></a>
+</p>
+
+### 2. Full LocAvatar Web UI Dialogue Showcase (`480×2` → `960×1280`)
+
+<!-- GITHUB_INLINE_VIDEO: Drag char01_realita_h3_en_480x2_ui.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4">
+    <img src="docs/images/char01-ui-en.jpg" alt="Play the SenseNova-Realita H3 Full Web UI Demo (EN, 480x2)" width="880" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/SenseNova-Realita-V1.0-Comfyui/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4"><strong>▶ Watch SenseNova-Realita H3 Web UI Demo (36 s)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://files.locraft.app/locavatar/demo-en.mp4"><strong>▶ Watch Vidu S3 Portrait Demo (26 s)</strong></a>
+</p>
 
 ---
 
 ## Performance
 
-All video throughput numbers are measured with `vidu_generate --benchmark` (5 s driving audio, 120 frames at 24 fps, seed 42). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full methodology and reproducibility commands.
+### 1. Three-Engine Head-to-Head on RTX 5090 (`480×640` → `960×1280`, 2× NanoVSR)
 
-### RTX 5090 (`sm_120`, 384×640 → 768×1280 w/ 2× NanoVSR)
+Measured across the 6 dialogue turns of the showcase above (`locavatar-char-01`, 24 fps = real time):
 
-| Configuration | Warm Time (5 s clip) | Throughput | Speedup |
-| --- | ---: | ---: | ---: |
-| Baseline (BF16 projection cache) | 6.99 s | 17.17 fps | 1.00× |
-| **MXFP8 caches + SageAttention + fused kernels** | **2.95 s** | **40.66 fps** | **2.37×** |
-| + `VIDU_FAST_CUDNN=1` (non-deterministic) | 2.85 s | 42.19 fps | 2.46× |
+| Engine | Quantization & Decoder Stack | `480×2` Throughput | `480` 1× Base | TTFF | Peak VRAM | Mode |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Vidu S3** | Avatar Mini INT4 · MXFP8 dual-resident + Sage + 2× NanoVSR | **29.7 fps** (`34.2 fps` CLI) | **33.1+ fps** | 2.30 s | 30.4 GiB (`18.1 GiB` CLI) | Streaming (`--live-worker`) |
+| **SenseNova-Realita H3** | SVDQuant-r32 NVFP4 (W4A4 TC) + **Sol-H3 24L VAE** + 2× NanoVSR | **21.1 fps** | **29.0 fps** (steady **29.5**) | **1.25 s** | **24.3 GiB** | Causal 17f Streaming |
+| **Original H3 (Pi-H3 2-step)** | Ref2VA NVFP4 + Pi-H3 1.5 2-step DWD + Sol-H3 24L + 2× NanoVSR | 10.5 fps | 12.1 fps | Full-clip | **22.2 GiB** | Non-causal Full-clip |
 
-### RTX 5090 Throughput by Resolution
+### 2. SenseNova-Realita H3 Video VAE Comparison on RTX 5090 (6 Official Cases Mean, 5 s / 124 f)
 
-| Base Size | Base FPS (Real-time) | With 2× NanoVSR | Output Size | 2× Real-time |
-| --- | ---: | ---: | --- | ---: |
-| `384×640` | — | **40.66 fps** | `768×1280` | **1.69×** |
-| `480×800` | 33.09 fps (1.38×) | **26.99 fps** | `960×1600` | **1.12×** |
-| `512×864` | 27.47 fps (1.14×) | 22.90 fps | `1024×1728` | 0.95× |
-| `640×1056` | 17.66 fps (0.74×) | 14.67 fps | `1280×2112` | 0.61× |
-| `768×1280` | 11.45 fps (0.48×) | 9.68 fps | `1536×2560` | 0.40× |
+Strictly controlled A/B (same SVDQuant-r32 NVFP4 DiT, 4-bit Qwen3-VL-32B, seed & driving audio — swapping only the Video VAE):
 
-```mermaid
-xychart-beta
-    title "RTX 5090 Throughput by Base Size (FPS, 24 FPS = Real-Time)"
-    x-axis ["384x640 (2x)", "480x800 (2x)", "512x864 (2x)", "640x1056 (2x)", "768x1280 (2x)"]
-    y-axis "FPS" 0 --> 45
-    bar [40.66, 26.99, 22.90, 14.67, 9.68]
+| Short Side | Video VAE | 5 s Time | End-to-End / Steady FPS | VAE Decode | Peak VRAM (Mean) | Sharpness (Lap / Ten) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **384** | FAST8 (8L, CAS 0.42) | 4.41 s | 28.14 / **28.68 fps** | 0.71 s | 23.54 GiB | 637.7 / 581 |
+| **384** | **Sol-H3 (24L non-causal, CAS 0.25)** | **4.60 s** | **26.95 / 27.56 fps** | **1.31 s** | 26.33 GiB | **747.5 / 689** |
+| **384** | Full 36L (FP8+Sage, CAS 0.28) | 5.23 s | 23.70 / 24.16 fps | 2.89 s | 24.67 GiB | 821.0 / 639 |
+| **480** | FAST8 (8L, CAS 0.42) | 5.45 s | 22.78 / **23.47 fps** | 1.21 s | 24.59 GiB | 514.2 / 462 |
+| **480** | **Sol-H3 (24L non-causal, CAS 0.25)** | **5.87 s** | **21.14 / 21.71 fps** | **2.28 s** | 27.07 GiB | **629.3 / 569** |
+| **480** | Full 36L (FP8+Sage, CAS 0.28) | 6.60 s | 18.78 / 19.22 fps | 4.47 s | 24.90 GiB | 650.7 / 527 |
+| **512** | FAST8 (8L, CAS 0.42) | 6.20 s | 20.02 / 20.56 fps | 1.75 s | 25.37 GiB | 532.8 / 472 |
+| **512** | **Sol-H3 (24L non-causal, CAS 0.25)** | **6.61 s** | **18.77 / 19.21 fps** | **2.63 s** | 28.09 GiB | **650.3 / 578** |
+| **512** | Full 36L (FP8+Sage, CAS 0.28) | 8.11 s | 15.29 / 15.57 fps | 6.31 s | 25.93 GiB | 687.8 / 541 |
+
+### 3. Vidu S3 Resolution Scaling & RTX 4090 / Multi-GPU Highlights
+
+| GPU & Engine | Base → Output Resolution | Warm Throughput | Notes |
+| --- | --- | ---: | --- |
+| **RTX 5090 · Vidu S3** | `384×640` → **`768×1280`** (2×) | **40.66 fps** (`1.69× RT`) | MXFP8 + Sage + NanoVSR (`42.19 fps` w/ `VIDU_FAST_CUDNN=1`) |
+| **RTX 5090 · Vidu S3** | `480×800` → **`960×1600`** (2×) | **26.99 fps** (`1.12× RT`) | Base `33.09 fps`; `512×864` 2×: `22.90 fps` |
+| **RTX 4090 · Vidu S3** | `288×480` → **`576×960`** (2×) | **24.72 fps** (`1.03× RT`) | BF16 backbone cache + SageAttention + `--weight-cache` |
+| **RTX 4090 · Realita H3** | `288×480` (causal streaming) | **27.19 fps** (`1.13× RT`) | SM89 W4A8 INT8/FP8 TC + 3-tier pinned RAM async DMA (**3.65×** under overflow) |
+| **4× RTX 2080 Ti · Vidu S3** | `288×480` → **`576×960`** (2×) | **16.17 fps** | `--pipeline` 4-GPU concurrent mode |
+
+- **Speech Pipeline (RTX 5090)**: **ASR** (`SenseVoice-Small-INT8`, CPU 4t) **71.4 ms** for 4.8 s audio (~67× RT); **TTS** (`MOSS-TTS-Nano-100M`, CUDA) **~4.5× RT** native 48 kHz stereo.
+- Full benchmark methodology & reproducibility: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md).
+
+---
+
+## Quick Start
+
+Detailed installation, build, CLI flags, multi-GPU, and RTX 4090 sync guides live in dedicated docs so this README stays concise:
+
+- **Vidu S3 Complete Guide**: [docs/VIDU_S3.md](docs/VIDU_S3.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
+- **SenseNova-Realita (H3) Complete Guide**: [docs/H3_REALITA.md](docs/H3_REALITA.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md)
+
+<details>
+<summary><strong>Quick Start — Vidu S3 (Download, Build &amp; Run)</strong></summary>
+
+```bash
+# 1. Download Vidu S3 + shared ASR/TTS/VAD bundle
+huggingface-cli download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
+
+# 2. Build (set cuda_arch=89 for RTX 4090, 120 for RTX 5090)
+python3 -m venv .venv
+.venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
+torch_root=$(.venv/bin/python -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent)')
+cmake -S . -B build-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_BUILD_VIDU_S3=ON -DLOCAVATAR_BUILD_H3=OFF \
+  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" -DLOCAVATAR_CUDNN_ROOT="$torch_root/../nvidia/cudnn"
+cmake --build build-sm120 --target vidu_generate vidu_validate -j "$(nproc)"
+
+# 3. Run 5s CLI generation (768x1280 @ 40.66 fps on RTX 5090)
+build-sm120/bin/vidu_generate \
+  --model-root models/avatar-mini-int4 --avatar-size 384 640 \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration --seed 42 \
+  --weight-cache runs/weight-cache --cache-backbone-mxfp8 --cache-refiner-mxfp8 --sage-attention all \
+  --nanovsr models/avatar-mini-int4/upscale_models/nanovsr_644k_x4.safetensors --upscale 2 \
+  --output output.mp4
 ```
 
-### RTX 4090 (`sm_89`, 288×480 → 576×960 w/ 2× NanoVSR)
+See [docs/VIDU_S3.md](docs/VIDU_S3.md) for RTX 4090, Blackwell NVFP4, and multi-GPU options.
 
-| Configuration | Warm Time (5 s clip) | Throughput |
-| --- | ---: | ---: |
-| Before optimization | 5.69 s | 21.10 fps |
-| BF16 projection cache + fused kernels + channels-last VAE | **4.92 s** | **24.39 fps** |
-| + `--sage-attention all` | **4.85 s** | **24.72 fps** |
+</details>
 
-### Weight Footprint, NVFP4 (Blackwell) & Persistent Weight Cache
+<details>
+<summary><strong>Quick Start — SenseNova-Realita V1.0 H3 (Download, Build &amp; Run)</strong></summary>
 
-| Format / Mode | Backbone | Refiner | Combined | Cold Load → Warm Cache Load | Notes |
-| --- | ---: | ---: | ---: | :---: | :--- |
-| Original (`int4` + `int8`) | 16.00 GiB | 15.60 GiB | 31.60 GiB | ~31 s + ~29 s (no cache) | Includes 15.2 GiB of AdaLN `modulate_proj` weights folded at load time |
-| **Packed + `--weight-cache`** (RTX 4090) | **6.90 GiB** | **9.60 GiB** | **16.50 GiB** | **`2.25 s` + `2.48 s`** (**12–20× faster**) | Bit-exact output (`PSNR = inf` vs uncached); folds AdaLN & pre-packs weights |
-| **Blackwell NVFP4** (`sm_120`, cuBLAS 12.8+) | **7.46 GiB** | **5.17 GiB** | **12.63 GiB** | Auto-loads pre-exported `*_nvfp4.safetensors` | 60% smaller; both models + VAE + MOSS-TTS fit simultaneously in 32 GB RTX 5090 (100% byte-exact E2M1/`SWIZZLE_32_4_4` verified; RTX 5090 GEMM FPS benchmark pending) |
+```bash
+# 1. Download SenseNova-Realita H3 bundle (skips legacy 25.3 GiB INT8 Qwen3-VL; uses 15.3 GiB 4-bit NVFP4)
+huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
+  --local-dir models/SenseNova-Realita-V1.0-Comfyui \
+  --exclude "text_encoders/*int8_convrot*"
 
-### RTX 2080 Ti (`sm_75`, `multigpu` branch)
+# 2. Build standalone H3 engine (no LibTorch required; cuda_arch=89 for RTX 4090, 120 for RTX 5090)
+cmake -S . -B build-sm120-h3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_BUILD_VIDU_S3=OFF -DLOCAVATAR_BUILD_H3=ON -DLOCAVATAR_BUILD_TESTS=OFF
+cmake --build build-sm120-h3 --target h3_stream_daemon h3_generate h3_decode -j "$(nproc)"
 
-| Setup | Base → Output | Clip | Warm / Stage Time | Throughput |
-| --- | --- | --- | --- | ---: |
-| **4× RTX 2080 Ti (`--pipeline`)** | `288×480` → `576×960` (2×) | 5 s (120 f) | `pipeline_4gpu` **6.52 s** / total **7.42 s** | **16.17 fps** |
-| **4× RTX 2080 Ti (`--no-pipeline`)** | `288×480` → `576×960` (2×) | 5 s (120 f) | total 25.56 s | 4.69 fps |
-| **1× RTX 2080 Ti (offline max)** | `384×640` → `768×1280` (2×) | 1 s (24 f) | Backbone 2.73 s / Refiner 323.74 s | offline |
+# 3. Run streaming RefA2V (pick --vae fast8 for max FPS or --vae sol24 for 24L 36L-class sharpness)
+.venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
+  --models models/SenseNova-Realita-V1.0-Comfyui --mode streaming --variant nvfp4-auto \
+  --vae sol24 --force-vae --schedule euler --sampler renoise --steps 4 --video-shift 5.0 \
+  --image assets/demo/avatar_example_image.png --driving-audio assets/demo/avatar_example_audio.wav \
+  --prompt "<Picture 1> Fixed tripod close-up portrait speaking naturally to the camera, no subtitles." \
+  --width 480 --height 640 --frames 124 --out runs/h3-stream
+```
 
-### Speech Pipeline (RTX 5090)
+See [docs/H3_REALITA.md](docs/H3_REALITA.md) for RefA2VA, offline quantization, and RTX 4090 settings.
 
-- **ASR (`SenseVoice-Small-INT8`, ONNX CPU 4 threads)**: **71.4 ms** for 4.8 s audio (~67× real time, bilingual `zh`/`en`).
-- **TTS (`MOSS-TTS-Nano-100M`, ONNX CUDA EP)**: **~4.5× real time** (2.24 s audio in 0.50 s; 6.96 s audio in 1.58 s; native 48 kHz stereo output).
+</details>
+
+<details>
+<summary><strong>Quick Start — Interactive Web Voice Demo (Both Engines)</strong></summary>
+
+```bash
+# Install web bridge deps & build frontend (Node.js 22+)
+.venv/bin/python -m pip install -r apps/web/server/vidu_live_requirements.txt
+(cd apps/web && npm ci && npm run build)
+
+# Launch with Vidu S3:
+ENGINE="$PWD/build-sm120/bin/vidu_generate" MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
+  apps/web/run-demo.sh --host 0.0.0.0 --port 8894 --weight-cache runs/weight-cache
+
+# Or launch with SenseNova-Realita H3 (switchable in UI when both binaries & models are present):
+ENGINE="$PWD/build-sm120-h3/bin/h3_stream_daemon" \
+H3_MODELS="$PWD/models/SenseNova-Realita-V1.0-Comfyui" \
+MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
+  apps/web/run-h3-demo.sh --host 0.0.0.0 --port 8894
+```
+
+</details>
 
 ---
 
@@ -105,236 +195,27 @@ xychart-beta
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (CLI, Web Demo, & Multi-GPU) |
+| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3, CLI, Web Demo & Multi-GPU) |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
-### TODO
+---
 
-- [x] Multi-GPU support (`--pipeline` 2-GPU & 4-GPU concurrent modes + `2/3/4/8`-GPU layer sharding; 4× RTX 2080 Ti verified, 2-GPU & 3090/4090/5090 code-ready pending verification)
-- [x] Blackwell NVFP4 (`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`) backend & pre-exported weights (`12.63 GiB` total) + persistent weight cache (`--weight-cache`)
-- [x] **SenseNova-Realita-V1.0 (H3)** native CUDA engine (`engines/nvidia/h3`): RefA2VA / RefA2V, NVFP4 ConvRot-256 + offline Pi-H3 1.5 DWD folding, 17-frame causal KV-cache streaming (`h3_stream_daemon`), FAST8 VAE, and Web Live Demo integration (`apps/web/run-h3-demo.sh`). See [docs/H3_REALITA.md](docs/H3_REALITA.md).
-- [ ] Windows desktop app
-- [ ] macOS desktop app
+## Documentation
+
+- [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 download, build, CLI, multi-GPU, and Web Demo guide
+- [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0 (H3) build, Sol-24L/FAST8 VAE, CLI, and Web Demo guide
+- [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090 (`sm_89`, 24 GB) sync, 3-tier DMA, and 18-case benchmark suite
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 
 ---
 
-## Getting Started
+## Licenses & Acknowledgements
 
-### 1. Download Models
+LocAvatar integrates and builds upon the following upstream open-source models and libraries:
 
-Download the unified model bundle from Hugging Face ([`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)), which includes Vidu S3 Avatar Mini (`diffusion_models`, `vae`, `text_encoders`, `audio_encoders`, `upscale_models`), pre-exported Blackwell NVFP4 weights (`diffusion_models/*_nvfp4.safetensors`, `12.63 GiB`), and `tts/`, `asr/`, `vad/`:
+- **Vidu S3** ([shengshu-ai/Vidu-S3](https://github.com/shengshu-ai/Vidu-S3), [GensPI/Vidu-S3](https://huggingface.co/GensPI/Vidu-S3)): Governed by the [Vidu S3 Community Model License Agreement](LICENSE) (*"This product is based on Vidu S3"*).
+- **SenseNova-Realita V1.0 & MiniMax-H3** ([OpenSenseNova/SenseNova-Realita](https://github.com/OpenSenseNova/SenseNova-Realita), [sensenova/SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0), [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3)): SenseNova-Realita inference code is Apache-2.0; SenseNova-Realita V1.0, MiniMax-H3, [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE), and FastH3 (8L) model weights are governed by the [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE).
+- **Multimodal & Speech Components**: Qwen3-VL-32B (Apache-2.0), NanoVSR (MIT), SenseVoice-Small-INT8, MOSS-TTS-Nano-100M, Silero VAD (MIT), CUTLASS, FlashAttention, and SageAttention.
 
-```bash
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
-
-# Optional: skip the 12.63 GiB Blackwell NVFP4 weights on non-Blackwell GPUs (RTX 4090 / 3090 / 2080 Ti)
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4 \
-  --exclude "diffusion_models/*_nvfp4.*"
-```
-
----
-
-### 2. Pure CLI Runtime (Build & Run)
-
-#### Prerequisites (Ubuntu / Linux)
-- CUDA Toolkit (`12.1+` for RTX 4090, `12.8+` for RTX 5090)
-- CMake `3.25+`, C++20 compiler, Rust & Cargo, `build-essential`, `libssl-dev`, `ffmpeg` / `ffprobe`
-- Python `3.10+` with CUDA-enabled PyTorch `2.8.0` (provides LibTorch & cuDNN headers/libs)
-
-#### Build
-
-```bash
-cuda_arch=120 # use 89 for RTX 4090
-cuda_root=/usr/local/cuda-12.8
-build="$PWD/build-sm$cuda_arch"
-models="$PWD/models/avatar-mini-int4"
-
-python3 -m venv .venv
-.venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
-
-torch_root=$(.venv/bin/python -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent)')
-cudnn_root="$torch_root/../nvidia/cudnn"
-
-cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_root" \
-  -DCMAKE_CUDA_ARCHITECTURES="$cuda_arch" \
-  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
-cmake --build "$build" -j 4
-```
-
-#### Run CLI Generation
-
-```bash
-nv="$torch_root/../nvidia"
-export LD_LIBRARY_PATH="$nv/cudnn/lib:$nv/cuda_nvrtc/lib:$nv/nvjitlink/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-
-# Inspect model bundle
-"$build/bin/vidu_validate" "$models" inspect
-
-# Generate 5s 768x1280 (384x640 + 2x NanoVSR) video on RTX 5090 (MXFP8)
-"$build/bin/vidu_generate" \
-  --model-root "$models" --avatar-size 384 640 \
-  --image assets/demo/avatar_example_image.png \
-  --audio assets/demo/avatar_example_audio.wav \
-  --prompt-file assets/demo/avatar_example_prompt.json \
-  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
-  --cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all \
-  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
-  --output output.mp4
-
-# Optional: Blackwell NVFP4 mode on RTX 5090 (CUDA 12.8+, auto-loads pre-exported *_nvfp4.safetensors)
-"$build/bin/vidu_generate" \
-  --model-root "$models" --avatar-size 384 640 \
-  --image assets/demo/avatar_example_image.png \
-  --audio assets/demo/avatar_example_audio.wav \
-  --prompt-file assets/demo/avatar_example_prompt.json \
-  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
-  --cache-backbone-nvfp4 --cache-refiner-nvfp4 --sage-attention all \
-  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
-  --output output-nvfp4.mp4
-```
-
-> - **RTX 4090 (`sm_89`)**: replace `--cache-backbone-mxfp8 --cache-refiner-mxfp8` with `--cache-backbone-bf16` and use `--avatar-size 288 480`.
-> - **Fast warm reloads (`--weight-cache`)**: pass `--weight-cache /path/to/fast-ssd` (or set `LOCAVATAR_WEIGHT_CACHE`) to persist folded AdaLN & packed weights on local SSD/NVMe, cutting Backbone + Refiner load time from ~60 s down to ~4.7 s (`PSNR = inf` bit-exact parity).
-> - **Manual NVFP4 export & verification**: run `"$build/bin/vidu_validate" "$models" export-nvfp4 "$out_dir"` to export NVFP4 safetensors from `avatar-mini-int4`, or `"$build/bin/vidu_validate" --nvfp4-selftest` / `--probe` to check GPU capability.
-
-#### Multi-GPU & Single RTX 2080 Ti (`sm_75`, `multigpu` branch)
-
-- **2-GPU concurrent pipeline (`--pipeline` on 2 GPUs, or `LOCAVATAR_PIPELINE_GPUS=2`)**: keeps Backbone resident on GPU `0` and Refiner + VAE + NanoVSR on GPU `1` with overlapped streaming (ideal for 2× RTX 3090 / 4090 / 5090; eliminates per-turn Unified Memory swapping).
-- **4× RTX 2080 Ti (`--pipeline`, 4-GPU concurrent)**: auto-enabled on `>= 4` GPUs with `< 20 GiB` VRAM (GPUs `0,1` Backbone, `2,3` Refiner + VAE/NanoVSR); on 4× 3090/4090/5090 (`>= 24 GB`), pass `--pipeline` explicitly:
-  ```bash
-  "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
-    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
-    --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
-    --fast-math --pipeline --seed 42 --benchmark \
-    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output.mp4
-  ```
-- **2, 3, 4, or 8 GPUs (layer-sharded sequential)**: pass `--no-pipeline` and set `LOCAVATAR_BACKBONE_DEVICES` / `LOCAVATAR_REFINER_DEVICES` (e.g. `0,1` or `0..7`; required on `>= 24 GB` cards which otherwise default to GPU `0`). On 8-GPU hosts, `--pipeline` uses GPUs `0..3` only (launch a second process with `CUDA_VISIBLE_DEVICES=4,5,6,7` for data parallelism).
-- **Single RTX 2080 Ti (11 GB, offline)**: supports up to **`384×640` + 2× NanoVSR (`768×1280`)** via automatic Unified Memory (`CudaWeightSet`) for the 16.7 GB INT8 Refiner:
-  ```bash
-  CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" --avatar-size 384 640 \
-    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
-    --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
-    --fast-math --no-pipeline --seed 42 \
-    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output-1gpu.mp4
-  ```
-
-See [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md#multi-gpu-configuration-multigpu-branch) for the full multi-GPU matrix.
-
----
-
-### 3. Web Demo (Setup & Run)
-
-#### Install Web & Voice Dependencies
-
-```bash
-# Install Python bridge dependencies (ensure onnxruntime-gpu is used, not CPU onnxruntime)
-.venv/bin/python -m pip install -r apps/web/server/vidu_live_requirements.txt
-
-# Build React frontend (Node.js 22+)
-(cd apps/web && npm ci && npm run build)
-```
-
-#### Launch
-
-Use [apps/web/run-demo.sh](apps/web/run-demo.sh) (it automatically adds all `nvidia/*/lib` directories from the venv to `LD_LIBRARY_PATH` so `onnxruntime-gpu` finds `libcufft.so.11` and runs TTS on CUDA):
-
-```bash
-ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
-  apps/web/run-demo.sh --host 0.0.0.0 --port 8894
-# Optional: pass --weight-cache /path/to/fast-ssd for ~5 s warm model reload, or --size 288x2|384x2|480x2
-```
-
-- **Auto GPU profile**: `vidu_live.py` automatically probes the local GPU via `vidu_validate --probe` to select MXFP8 + `480x2` on `>= 28 GiB` Blackwell, BF16 backbone cache + `288x2` on `>= 20 GiB` Ada/Ampere (RTX 4090/3090), or `--fast-math` + `288x2` on Turing/low-VRAM cards.
-
-- **Local access**: Open `http://localhost:8894`
-- **Remote HTTPS proxy**: Pass `--allowed-origin https://your-proxy.example.com:port` to switch the media bridge from WebRTC to WebSocket so microphone permissions and media work over HTTPS proxies.
-
-#### Voice Cloning (Web UI & CLI)
-
-In the Web UI, click **Clone Voice** next to the **Voice** selector to upload or record a 1–15 s clean speech clip (clips longer than 15 s are automatically trimmed), test it with custom text, name it, and activate it immediately without restarting the video worker.
-
-You can also clone and load voices from the command line using `apps/web/server/vidu_live_tts.py`:
-
-```bash
-# 1. Clone a reference clip (auto-trimmed to 15 s), save voice JSON, and synthesize a test WAV
-.venv/bin/python apps/web/server/vidu_live_tts.py \
-  --moss "$models/tts/moss-tts-nano-onnx" \
-  --clone reference.wav --name "My Voice" \
-  --save-voice runs/web/voices/my-voice.json \
-  --text "Hello, this is my cloned voice." \
-  --output cloned_test.wav
-
-# 2. Load a saved cloned voice JSON from the CLI to synthesize more speech
-.venv/bin/python apps/web/server/vidu_live_tts.py \
-  --moss "$models/tts/moss-tts-nano-onnx" \
-  --voice-file runs/web/voices/my-voice.json \
-  --text "Testing the saved cloned voice." \
-  --output cloned_again.wav
-```
-
-Any `*.json` voice file saved in `$WORK/voices/` (default `runs/web/voices/`) is automatically loaded into the Web UI voice selector on startup.
-
----
-
-## Optimization Details
-
-1. **MXFP8 Projection Caches & SageAttention (Blackwell / RTX 5090)**: Caches quantized MXFP8 weights for both the Vidu backbone and Refiner (`--cache-backbone-mxfp8`, `--cache-refiner-mxfp8`) together with `--sage-attention all` and fused CUDA kernels, lifting `384×640` + `2× NanoVSR` from `17.17 fps` to `40.66 fps` (2.37×).
-2. **Channels-Last LightVAE & Fused H3 Convolutions**: Eliminates layout transposes inside the LightVAE decoder and fuses causal H3 convolution stages.
-3. **NanoVSR Integer 2× Weight Folding**: Folds the 2× downsampling directly into the final pixel-shuffle convolution weights of the ×4 NanoVSR network, processing in strip tiles to minimize peak VRAM.
-4. **BF16 Cache Fallback (Ada / RTX 4090)**: Uses `--cache-backbone-bf16` + `--sage-attention all` to clear 24 fps real-time generation (`24.72 fps`) at `288×480` → `576×960` within 24 GB VRAM.
-5. **Blackwell NVFP4 (`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`)**: Packs Backbone (`7.46 GiB`) and Refiner (`5.17 GiB`) into `12.63 GiB` total (-60% vs INT4+INT8) with pre-folded AdaLN tables and native Blackwell cuBLASLt 12.8+ `CUDA_R_4F_E2M1` GEMM (`--cache-backbone-nvfp4`, `--cache-refiner-nvfp4`), automatically loading pre-exported `diffusion_models/*_nvfp4.safetensors` when present.
-6. **Persistent Weight Cache & Fast NanoVSR First Pass**: `--weight-cache` caches folded AdaLN & packed weights to local SSD (cutting Backbone + Refiner load from ~60 s to ~4.7 s with bit-exact parity), while heuristic-first cuDNN selection + `N=1` feature extraction reduces NanoVSR's first-pass compile time from `24.1 s` to `5.5 s` with zero warm-speed regression.
-
----
-
-## Real-Time Pipeline & Engineering Highlights
-
-```mermaid
-flowchart LR
-    Browser[Browser Mic & UI] -->|WebRTC / WebSocket| Bridge[Python Media Bridge]
-    Bridge --> VAD[Silero VAD 0.4s Endpoint]
-    VAD --> ASR[SenseVoice-Small-INT8]
-    ASR --> LLM[Built-in or Speculative LLM]
-    LLM --> TTS[MOSS-TTS-Nano CUDA]
-    TTS -->|48kHz Stereo WAV| Worker[vidu_generate --live-worker]
-    Worker -->|0.5s RGB+PCM Windows| Bridge
-    Bridge -->|5-Frame Crossfade| Browser
-```
-
-Key real-time engineering problems solved in `locavatar`:
-
-- **Instant Barge-In & Cooperative Cancellation**: Speaking while the avatar is replying sends `{"cancel": id}` over stdin to `vidu_generate`, stopping the in-flight render at the next 0.5 s window boundary without desynchronizing stdin/stdout or deleting temporary driving WAV files prematurely.
-- **Fast Voice Switching Without Restarting the Engine**: Switching TTS voices keeps the `vidu_generate` worker and idle motion loop resident in VRAM, re-rendering only the introductions (~17 s) instead of restarting CUDA/TRT warmup (~110 s+).
-- **Non-Blocking Warmup**: After applying a new portrait or resolution, the server reaches `ready` right after generating the idle loop and introductions, while common quick replies and acknowledgements warm up in the background whenever no conversation is active.
-- **ORT CUDA EP Library Discovery**: `run-demo.sh` exports every `nvidia/*/lib` directory in the venv to `LD_LIBRARY_PATH`, preventing `onnxruntime-gpu` from silently falling back to CPU when `libcufft.so.11` is not on the system linker path.
-
----
-
-## References & Credits
-
-- **Vidu S3**: [shengshu-ai/Vidu-S3](https://github.com/shengshu-ai/Vidu-S3)
-- **MOSS-TTS-Nano-100M**: [OpenMOSS-Team/MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M)
-- **SenseVoice-Small**: [FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)
-- **Silero VAD**: [snakers4/silero-vad](https://github.com/snakers4/silero-vad) (MIT)
-- **Wan2.2 VAE / LightVAE**: [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) (Apache-2.0)
-- **T5Gemma**: [google/t5gemma-9b-9b-prefixlm-it](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it)
-- **wav2vec2-base-960h**: [facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) (Apache-2.0)
-
----
-
-## License
-
-This product is based on Vidu S3.
-
-LocAvatar is distributed under the [Vidu S3 Community Model License Agreement](LICENSE), which includes the Acceptable Use Policy. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE) for the terms and attributions that apply to the bundled code and the model components.
-
----
-
-## Community
-
-<p>
-  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="200" alt="Scan to join the LocAvatar WeChat community group" />
-</p>
+See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full legal notices and per-component license terms.
