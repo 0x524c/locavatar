@@ -10,9 +10,10 @@
 
 | 优化项 | RTX 5090 (SM 120 / 32 GB) | RTX 4090 (SM 89 / 24 GB) |
 | :--- | :--- | :--- |
-| **Realita H3 DiT 权重** | `nvfp4-auto` 自动选 `SVDQuant-r32 NVFP4`（硬件 W4A4 FP4 TC） | `nvfp4-auto` 自动跳过 `svdquant`，选 `nvfp4-base`（`ConvRot-256 NVFP4`，GPU 128-bit 解包 → **INT8 Tensor Core W4A8**，零精度损失） |
+| **Realita H3 DiT 权重** | `nvfp4-auto` 自动选 `SVDQuant-r32 NVFP4`（硬件 W4A4 FP4 TC） | `nvfp4-auto` 优先选 `nvfp4-base`（`ConvRot-256 NVFP4` W4A8 INT8 TC，无 LoRA 开销），若仅同步了 `SVDQuant-r32` 权重也可**原生无缝回退运行**（`sm89_svdquant_r32_h16_int8_tc` W4A8 INT8 TC + rank-32 BF16 旁路） |
+| **3 级权重驻留 & 异步 DMA** | GPU 显存热缓存全驻留（0 pinned RAM 占用） | **新增 Tier-2 锁页主机内存（默认 12 GiB，`H3_DIT_PINNED_CACHE_MIB`）+ `linear_2slot` 独立拷贝流异步预取**：仅对溢出显存的权重提升至 pinned RAM，在 4090 风格显存溢出（4 GiB DiT cache）下实测 **`3.14 → 11.64 fps`（+3.65×）** |
 | **Qwen3-VL-32B 文本编码器** | `qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors` (15.3 GB) | **完全通用！** 走 `h3_convrot_linear_nvfp4_int8_tc`（SM80+ INT8 TC），相比 INT8 省 ~10 GB 内存/磁盘且提速 ~44% |
-| **Video VAE（FAST8 & Full 36L）** | FP8 E4M3 cuBLASLt + SageAttention INT8 + 异步双流 + `tile_size=16` (`tile_overlap=2`) + GPU FidelityFX CAS（FAST8 `0.42` / 36L `0.28`） | **100% 全量生效！**（Ada SM 89 原生支持 FP8 E4M3 Tensor Core 与 INT8 SageAttention） |
+| **Video VAE（FAST8 / Sol-24L / Full 36L）** | FP8 E4M3 cuBLASLt + SageAttention INT8 + 低优先级异步双流 + 零分配 `FlashScratch` + 8-warp 无屏障全局注意力 + GPU FidelityFX CAS（FAST8 `0.42` / **Sol-24L `0.25`** / 36L `0.28`） | **100% 全量生效！**（Ada SM 89 原生支持 FP8 E4M3 TC 与 INT8 SageAttention；通过 `--vae sol24` 可启用 24 层非因果 Sol-H3-VAE，与官方 PyTorch `NonCausalViTDecoder` 逐像素对齐 **64.19 dB PSNR**） |
 | **实时防闪烁 & Prompt 硬化** | `vae_stream_blend_rgb24_kernel` 尾帧 `f+6` 修复 + `pingpong_loop` + RefA2V 抗字幕/防遮挡 Prompt + `seed=43` | **100% 全量生效！** |
 | **原版 H3 + Pi-H3 1.5 2-step DWD** | `minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors`（0-VAE Sol DWD） | **100% 全量生效！**（走 SM89 INT8 Tensor Core W4A8 + 24 GB 自动显存配额） |
 | **Vidu S3 权重缓存策略** | `--cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all` | `run_s3_batch.py` 自动切换为 `--cache-backbone-bf16 --cache-refiner-bf16 --sage-attention all`（免去 17 GB T5 BF16 缓存，两阶段卸载安全跑满 24 GB） |
@@ -89,6 +90,7 @@ cmake --build build-sm89 --target vidu_generate vidu_validate -j "$(nproc)"
 │   ├── tokenizer/tokenizer.json
 │   ├── vae/
 │   │   ├── fast-8L/decoder.safetensors
+│   │   ├── fast_h3_vae_noncausal_24l_bf16.safetensors                         # [可选，Sol-H3 24L 非因果 VAE，--vae sol24]
 │   │   ├── minimax_h3_video_vae_fp16.safetensors
 │   │   └── minimax_h3_audio_vae_fp32.safetensors
 │   └── upscale_models/nanovsr_644k_x4.safetensors
@@ -120,7 +122,23 @@ $PY engines/nvidia/h3/scripts/quantize_realita_nvfp4.py \
   --output ../models/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors
 ```
 
-> 注意：`quantize_realita_svdquant_nvfp4.py` 产出的 `*_svdquant_nvfp4.safetensors` 仅用于 RTX 5090 (SM 120) 硬件 W4A4 FP4 Tensor Core，RTX 4090 无需生成它；即使同目录中存在，`--h3-variant nvfp4-auto` 也会在 SM 89 上自动跳过并选择 `nvfp4-base`。
+> 注意：`quantize_realita_svdquant_nvfp4.py` 产出的 `*_svdquant_nvfp4.safetensors` 在 RTX 5090 (SM 120) 上走硬件 W4A4 FP4 TC；若 RTX 4090 上仅同步了该单一权重文件，引擎也已原生支持通过 `sm89_svdquant_r32_h16_int8_tc`（W4A8 INT8 TC + rank-32 BF16 旁路）直接运行。若同目录同时存在 `nvfp4-base` 与 `nvfp4-svdquant`，`--h3-variant nvfp4-auto` 在 SM 89 上仍会优先选无 rank-32 开销的 `nvfp4-base`。
+>
+> **可选下载 Sol-H3-VAE (24L 非因果解码器)**：来源 `Efficient-Large-Model/Sol-H3-VAE/sol_h3_vae.safetensors`（与 `Open-H3-Regenerate-2K/vae_fast/fast_h3_vae_noncausal_24l.safetensors` 字节级一致），将大线性层转为 BF16 后保存为 `vae/fast_h3_vae_noncausal_24l_bf16.safetensors`（3.02 GiB，GPU FP8 缓存约 1.62 GiB），即可通过 `--vae sol24` 或 `--h3-vae sol24` 启用。
+
+### 附：RTX 5090 实测 `FAST8 (8L) vs Sol-H3 (24L) vs Full 36L`（6 旗舰用例均值）
+
+| 短边 | Video VAE 方案 | 5s 生成耗时 | FPS (稳态) | VAE 耗时 | 峰值显存 (均) | 清晰度 Lap / Ten |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **384** | FAST8 (8L, CAS 0.42) | 4.41s | 28.14 (28.68) | 0.71s | 23.54 GiB | 637.7 / 581 |
+| **384** | **Sol-H3 (24L, CAS 0.25)** | **4.60s** | **26.95 (27.56)** | **1.31s** | 26.33 GiB | **747.5 / 689** |
+| **384** | Full 36L (FP8+Sage, CAS 0.28) | 5.23s | 23.70 (24.16) | 2.89s | 24.67 GiB | 821.0 / 639 |
+| **480** | FAST8 (8L, CAS 0.42) | 5.45s | 22.78 (23.47) | 1.21s | 24.59 GiB | 514.2 / 462 |
+| **480** | **Sol-H3 (24L, CAS 0.25)** | **5.87s** | **21.14 (21.71)** | **2.28s** | 27.07 GiB | **629.3 / 569** |
+| **480** | Full 36L (FP8+Sage, CAS 0.28) | 6.60s | 18.78 (19.22) | 4.47s | 24.90 GiB | 650.7 / 527 |
+| **512** | FAST8 (8L, CAS 0.42) | 6.20s | 20.02 (20.56) | 1.75s | 25.37 GiB | 532.8 / 472 |
+| **512** | **Sol-H3 (24L, CAS 0.25)** | **6.61s** | **18.77 (19.21)** | **2.63s** | 28.09 GiB | **650.3 / 578** |
+| **512** | Full 36L (FP8+Sage, CAS 0.28) | 8.11s | 15.29 (15.57) | 6.31s | 25.93 GiB | 687.8 / 541 |
 
 ---
 
@@ -147,8 +165,8 @@ $PY benchmarks/official/run_s3_batch.py          --benchmark-dir "$BENCH" --resu
 $PY benchmarks/official/run_h3_batch.py          --benchmark-dir "$BENCH"
 $PY benchmarks/official/run_orig_h3_dwd_batch.py --benchmark-dir "$BENCH"
 
-# Step 3: 跑 Realita H3 Full 36L VAE (FP8+Sage) vs FAST8 VAE 6 用例 × 384/480/512 单变量 A/B 对比
-$PY benchmarks/official/run_realita_36l_vs_fast8.py --benchmark-dir "$BENCH"
+# Step 3: 跑 Realita H3 FAST8 (8L) vs Sol-H3 (24L) vs Full 36L 6 用例 × 384/480/512 单变量 A/B 对比（支持 --vaes sol24,full）
+$PY benchmarks/official/run_realita_36l_vs_fast8.py --benchmark-dir "$BENCH" --vaes sol24,full
 
 # Step 4: 生成统一交互式 HTML 评测报告（含同步播放、分引擎筛选、各阶段耗时与峰值显存明细）
 $PY benchmarks/official/generate_report.py --benchmark-dir "$BENCH"

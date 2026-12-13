@@ -38,23 +38,24 @@ int current_device_major() {
 struct FlashScratch {
  Tensor qb, kb, vb, ob, lse, output, output_bf16, sage_out, sage_out_bf16;
  Tensor q8, k8, v8, qscale, kscale, vscale, anchors;
- int sage_padded = 0;
+ int sage_cap_padded = 0;
  int sage_cta_k = 0;
- int h = 0, t = 0, d = 0;
+ int h = 0, cap_t = 0, d = 0;
  void ensure(int heads, int tokens, int dim) {
-  if (h == heads && t == tokens && d == dim && qb.data()) return;
-  h = heads; t = tokens; d = dim;
-  sage_padded = 0;
+  if (h == heads && d == dim && tokens <= cap_t && qb.data()) return;
+  const int new_cap = (h == heads && d == dim) ? std::max(cap_t, tokens) : tokens;
+  h = heads; cap_t = new_cap; d = dim;
+  sage_cap_padded = 0;
   sage_cta_k = 0;
   q8 = Tensor(); k8 = Tensor(); v8 = Tensor(); qscale = Tensor(); kscale = Tensor();
   vscale = Tensor(); anchors = Tensor(); sage_out = Tensor(); sage_out_bf16 = Tensor();
   output = Tensor(); output_bf16 = Tensor();
-  const std::vector<int64_t> qshape{heads, tokens, dim};
+  const std::vector<int64_t> qshape{heads, cap_t, dim};
   qb = Tensor(qshape, DataType::BF16, Backend::CUDA);
   kb = Tensor(qshape, DataType::BF16, Backend::CUDA);
   vb = Tensor(qshape, DataType::BF16, Backend::CUDA);
   ob = Tensor(qshape, DataType::BF16, Backend::CUDA);
-  lse = Tensor({heads, tokens}, DataType::FP32, Backend::CUDA);
+  lse = Tensor({heads, cap_t}, DataType::FP32, Backend::CUDA);
  }
 };
 thread_local FlashScratch flash_scratch;
@@ -122,17 +123,19 @@ Tensor flash_attention_bf16_core(const Tensor&q,const Tensor&k,const Tensor&v, b
  else run_mha_fwd_<cutlass::bfloat16_t,64,false>(p,stream);
  check(cudaGetLastError());++calls;
  if (bf16_output) {
-  if (!flash_scratch.output_bf16.data() || flash_scratch.output_bf16.shape() != std::vector<int64_t>{t, int64_t(h) * d})
-   flash_scratch.output_bf16 = Tensor({t, int64_t(h) * d}, DataType::BF16, Backend::CUDA);
-  Tensor& output = flash_scratch.output_bf16;
-  merge_bf16<<<(output.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)ob.data(),(__nv_bfloat16*)output.data(),output.numel(),t,d,h);
-  check(cudaGetLastError());return output;
+  if (!flash_scratch.output_bf16.data() || flash_scratch.output_bf16.size(0) < t ||
+      flash_scratch.output_bf16.size(1) != int64_t(h) * d)
+   flash_scratch.output_bf16 = Tensor({flash_scratch.cap_t, int64_t(h) * d}, DataType::BF16, Backend::CUDA);
+  Tensor out = flash_scratch.output_bf16.slice_first_dim(0, t);
+  launch_merge_bf16(ob.data(), out.data(), out.numel(), t, d, h, stream);
+  check(cudaGetLastError());return out;
  }
- if (!flash_scratch.output.data() || flash_scratch.output.shape() != std::vector<int64_t>{t, int64_t(h) * d})
-  flash_scratch.output = Tensor({t, int64_t(h) * d},DataType::FP32,Backend::CUDA);
- Tensor& output = flash_scratch.output;
- merge_output<<<(output.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)ob.data(),(float*)output.data(),output.numel(),t,d,h);
- check(cudaGetLastError());return output;
+ if (!flash_scratch.output.data() || flash_scratch.output.size(0) < t ||
+     flash_scratch.output.size(1) != int64_t(h) * d)
+  flash_scratch.output = Tensor({flash_scratch.cap_t, int64_t(h) * d}, DataType::FP32, Backend::CUDA);
+ Tensor out = flash_scratch.output.slice_first_dim(0, t);
+ merge_output<<<(out.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)ob.data(),(float*)out.data(),out.numel(),t,d,h);
+ check(cudaGetLastError());return out;
 }
 
 Tensor sage_attention_bf16_core(const Tensor& q, const Tensor& k, const Tensor& v, bool bf16_output = false) {
@@ -141,15 +144,16 @@ Tensor sage_attention_bf16_core(const Tensor& q, const Tensor& k, const Tensor& 
  flash_scratch.ensure(h, t, d);
  const int cta_k = (d == 64) ? 64 : 128;
  const int padded = ((t + cta_k - 1) / cta_k) * cta_k;
- if (flash_scratch.sage_padded != padded || flash_scratch.sage_cta_k != cta_k || !flash_scratch.q8.data()) {
-  flash_scratch.q8 = Tensor({h,t,d}, DataType::INT8, Backend::CUDA);
-  flash_scratch.k8 = Tensor({h,t,d}, DataType::INT8, Backend::CUDA);
-  flash_scratch.v8 = Tensor({int64_t(h)*d,padded}, DataType::INT8, Backend::CUDA);
-  flash_scratch.qscale = Tensor({1,h,((t+127)/128)*32}, DataType::FP32, Backend::CUDA);
-  flash_scratch.kscale = Tensor({1,h,((t+cta_k-1)/cta_k)*4}, DataType::FP32, Backend::CUDA);
+ const int cap_padded = ((flash_scratch.cap_t + cta_k - 1) / cta_k) * cta_k;
+ if (padded > flash_scratch.sage_cap_padded || flash_scratch.sage_cta_k != cta_k || !flash_scratch.q8.data()) {
+  flash_scratch.q8 = Tensor({h, flash_scratch.cap_t, d}, DataType::INT8, Backend::CUDA);
+  flash_scratch.k8 = Tensor({h, flash_scratch.cap_t, d}, DataType::INT8, Backend::CUDA);
+  flash_scratch.v8 = Tensor({int64_t(h)*d, cap_padded}, DataType::INT8, Backend::CUDA);
+  flash_scratch.qscale = Tensor({1, h, ((flash_scratch.cap_t+127)/128)*32}, DataType::FP32, Backend::CUDA);
+  flash_scratch.kscale = Tensor({1, h, ((flash_scratch.cap_t+cta_k-1)/cta_k)*4}, DataType::FP32, Backend::CUDA);
   flash_scratch.vscale = Tensor({int64_t(h)*d}, DataType::FP32, Backend::CUDA);
   flash_scratch.anchors = Tensor({static_cast<int64_t>(h * sizeof(int))}, DataType::UINT8, Backend::CUDA);
-  flash_scratch.sage_padded = padded;
+  flash_scratch.sage_cap_padded = cap_padded;
   flash_scratch.sage_cta_k = cta_k;
  }
  auto& s = flash_scratch;
@@ -173,17 +177,16 @@ Tensor sage_attention_bf16_core(const Tensor& q, const Tensor& k, const Tensor& 
  check(cudaGetLastError());
  ++calls;
  if (bf16_output) {
-  if (!s.sage_out_bf16.data() || s.sage_out_bf16.shape() != std::vector<int64_t>{t, int64_t(h) * d})
-   s.sage_out_bf16 = Tensor({t, int64_t(h) * d}, DataType::BF16, Backend::CUDA);
-  Tensor& out = s.sage_out_bf16;
-  merge_bf16<<<(out.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)s.ob.data(),
-      (__nv_bfloat16*)out.data(), out.numel(), t, d, h);
+  if (!s.sage_out_bf16.data() || s.sage_out_bf16.size(0) < t || s.sage_out_bf16.size(1) != int64_t(h) * d)
+   s.sage_out_bf16 = Tensor({s.cap_t, int64_t(h) * d}, DataType::BF16, Backend::CUDA);
+  Tensor out = s.sage_out_bf16.slice_first_dim(0, t);
+  launch_merge_bf16(s.ob.data(), out.data(), out.numel(), t, d, h, stream);
   check(cudaGetLastError());
   return out;
  }
- if (!s.sage_out.data() || s.sage_out.shape() != std::vector<int64_t>{t, int64_t(h) * d})
-  s.sage_out = Tensor({t, int64_t(h) * d}, DataType::FP32, Backend::CUDA);
- Tensor& out = s.sage_out;
+ if (!s.sage_out.data() || s.sage_out.size(0) < t || s.sage_out.size(1) != int64_t(h) * d)
+  s.sage_out = Tensor({s.cap_t, int64_t(h) * d}, DataType::FP32, Backend::CUDA);
+ Tensor out = s.sage_out.slice_first_dim(0, t);
  merge_output<<<(out.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)s.ob.data(),
      (float*)out.data(), out.numel(), t, d, h);
  check(cudaGetLastError());
@@ -202,9 +205,10 @@ Tensor flash_attention_heads(const Tensor&q,const Tensor&k,const Tensor&v) {
  if(q.backend()!=Backend::CUDA||q.dtype()!=DataType::FP32||q.ndim()!=3||q.shape()!=k.shape()||q.shape()!=v.shape()||k.backend()!=Backend::CUDA||v.backend()!=Backend::CUDA||k.dtype()!=DataType::FP32||v.dtype()!=DataType::FP32||!q.is_contiguous()||!k.is_contiguous()||!v.is_contiguous()||q.size(0)<1||q.size(1)<1||(q.size(2)!=64&&q.size(2)!=128))throw std::invalid_argument("Invalid FlashAttention prepared QKV");
  if(current_device_major()<8)throw std::runtime_error("flash-bf16 requires SM80 or newer");
  flash_scratch.ensure(q.size(0), q.size(1), q.size(2));
- Tensor& qb = flash_scratch.qb;
- Tensor& kb = flash_scratch.kb;
- Tensor& vb = flash_scratch.vb;
+ const int64_t flat_n = q.numel();
+ Tensor qb = flash_scratch.qb.reshape({flash_scratch.qb.numel()}).slice_first_dim(0, flat_n).reshape(q.shape());
+ Tensor kb = flash_scratch.kb.reshape({flash_scratch.kb.numel()}).slice_first_dim(0, flat_n).reshape(q.shape());
+ Tensor vb = flash_scratch.vb.reshape({flash_scratch.vb.numel()}).slice_first_dim(0, flat_n).reshape(q.shape());
  const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
  cast_qkv<<<(q.numel()+255)/256,256,0,stream>>>(static_cast<const float*>(q.data()),static_cast<const float*>(k.data()),static_cast<const float*>(v.data()),static_cast<__nv_bfloat16*>(qb.data()),static_cast<__nv_bfloat16*>(kb.data()),static_cast<__nv_bfloat16*>(vb.data()),q.numel());
  check(cudaGetLastError());

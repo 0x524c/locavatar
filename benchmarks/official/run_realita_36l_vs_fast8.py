@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compare SenseNova-Realita H3 with Full 36L FP8+Sage Video VAE vs FAST8 Video VAE
-(alongside Official & Vidu S3) on 6 flagship official cases x 384 / 480 / 512.
+"""Compare SenseNova-Realita H3 across Video VAEs: FAST8 (8L) vs Sol-H3-VAE (24L non-causal FP8+Sage)
+vs Full 36L (FP8+Sage) (alongside Official & Vidu S3) on 6 flagship official cases x 384 / 480 / 512.
 
 Portable across RTX 4090 (SM89, 24 GiB) and RTX 5090 (SM120, 32 GiB).
 Reuses disk Qwen3-VL condition cache (`official_v4_{cid}_px{ref_max_px}`) for identical A/B inputs.
@@ -147,16 +147,20 @@ class H3DaemonClient:
 
 def generate_html(bench_dir: Path, cases_map: dict, size_table: dict, gpu_info: dict, html_only_label: str = "") -> None:
     out_36l = bench_dir / "outputs" / "h3_36l"
+    out_24l = bench_dir / "outputs" / "h3_sol24"
     out_html = bench_dir / "realita_36l_vs_fast8.html"
     cols = [
-        {"id": "fast8", "label": "Realita H3 + FAST8 VAE (CAS 0.42)", "badge": "fast8"},
-        {"id": "full36", "label": "Realita H3 + Full 36L VAE (FP8+Sage, CAS 0.28)", "badge": "full36"},
+        {"id": "fast8", "label": "Realita H3 + FAST8 (8L, CAS 0.42)", "badge": "fast8"},
+        {"id": "sol24", "label": "Realita H3 + Sol-H3 (24L 非因果 FP8+Sage, CAS 0.25)", "badge": "sol24"},
+        {"id": "full36", "label": "Realita H3 + Full 36L (FP8+Sage, CAS 0.28)", "badge": "full36"},
         {"id": "s3", "label": "Vidu S3 对照 (LightVAE)", "badge": "s3"},
     ]
 
     def load_rec(col_id: str, cid: str, sz: str) -> dict | None:
         if col_id == "fast8":
             jp = bench_dir / "outputs" / "h3" / cid / f"{sz}.json"
+        elif col_id == "sol24":
+            jp = out_24l / cid / f"{sz}.json"
         elif col_id == "full36":
             jp = out_36l / cid / f"{sz}.json"
         else:
@@ -286,14 +290,14 @@ th{{background:#121720;color:var(--mu)}} .num{{text-align:right;font-variant-num
 .sz-hdr{{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px}}
 .sbtn{{background:#21262d;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}}
 .sbtn:hover{{border-color:#79c0ff}} .sbtn.playing{{background:#1f6feb;border-color:#388bfd}}
-.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}} @media(max-width:900px){{.grid{{grid-template-columns:1fr}}}}
+.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}} @media(max-width:1100px){{.grid{{grid-template-columns:repeat(2,1fr)}}}} @media(max-width:700px){{.grid{{grid-template-columns:1fr}}}}
 .eng{{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px}} .hdr{{display:flex;justify-content:space-between;gap:6px;margin-bottom:6px;align-items:center}}
 .badge{{font-size:11px;font-weight:700;padding:2px 7px;border-radius:4px;color:#fff}}
-.badge.fast8{{background:#a371f7}} .badge.full36{{background:#2ea043}} .badge.s3{{background:#388bfd}}
+.badge.fast8{{background:#a371f7}} .badge.sol24{{background:#e3b341;color:#0d1117}} .badge.full36{{background:#2ea043}} .badge.s3{{background:#388bfd}}
 .fps{{font-family:monospace;font-weight:700;font-size:12px}} .eng video{{width:100%;max-height:320px;background:#000;border-radius:6px}} .meta{{font-size:12px;margin-top:6px}}
 </style></head><body>
 <header>
-  <h1>SenseNova-Realita H3：Full 36L VAE (FP8+Sage) vs FAST8 VAE 性能与画质对比</h1>
+  <h1>SenseNova-Realita H3：FAST8 (8L) vs Sol-H3 (24L) vs Full 36L Video VAE 性能与画质对比</h1>
   <div class="muted">测试机器：{html.escape(gpu_label)} · 严格单变量 A/B（同一 NVFP4 DiT、同一 4-bit Qwen3-VL 条件缓存、同一 seed、同一 5s 驱动音频，仅切换 Video VAE）· 附 Vidu S3 参照 · 更新时间：{now_str} · <a href="report.html" style="color:#79c0ff">18组全量报告</a></div>
 </header>
 <main>
@@ -342,8 +346,8 @@ document.querySelectorAll('.sz-block').forEach(b=>{{
       applyAud(mode); vs.forEach(v=>{{v.currentTime=0;}}); await Promise.all(vs.map(v=>v.play().catch(()=>{{}})));
       const tgl=b.querySelector('[data-act="toggle"]'); if(tgl){{tgl.textContent='⏸ 暂停同步'; tgl.classList.add('playing');}}
     }} else if(btn.dataset.act==='audio'){{
-      const order=['full36','fast8','s3','mute'];
-      const lbls={{full36:'🔊 音频:36L',fast8:'🔊 音频:FAST8',s3:'🔊 音频:S3',mute:'🔇 静音'}};
+      const order=['sol24','full36','fast8','s3','mute'];
+      const lbls={{sol24:'🔊 音频:24L',full36:'🔊 音频:36L',fast8:'🔊 音频:FAST8',s3:'🔊 音频:S3',mute:'🔇 静音'}};
       const nxt=order[(order.indexOf(mode)+1)%order.length];
       btn.dataset.audio=nxt; btn.textContent=lbls[nxt]; applyAud(nxt);
     }}
@@ -354,45 +358,35 @@ document.querySelectorAll('.sz-block').forEach(b=>{{
     print(f"Generated 36L vs FAST8 HTML -> {out_html}", flush=True)
 
 
-def main() -> None:
+def run_vae_pass(
+    bench_dir: Path,
+    h3_models: Path,
+    daemon_bin: Path,
+    variant: str,
+    vae_kind: str,
+    cases_map: dict,
+    size_table: dict,
+    gpu_info: dict,
+    force: bool,
+) -> None:
     from tokenizers import Tokenizer
 
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--benchmark-dir", type=Path, default=default_benchmark_dir())
-    ap.add_argument("--h3-models", type=Path, default=default_h3_models())
-    ap.add_argument("--daemon-bin", type=Path, default=None)
-    ap.add_argument("--variant", default="nvfp4-auto")
-    ap.add_argument("--force", action="store_true")
-    ap.add_argument("--html-only", action="store_true", help="Only regenerate realita_36l_vs_fast8.html")
-    args = ap.parse_args()
-
-    bench_dir = args.benchmark_dir.expanduser().resolve()
-    h3_models = args.h3_models.expanduser().resolve()
-    cases_map = {c["id"]: c for c in json.loads((bench_dir / "cases_manifest.json").read_text(encoding="utf-8"))}
-    size_table = json.loads((bench_dir / "size_table.json").read_text(encoding="utf-8"))
-    gpu_info = detect_gpu_info()
-
-    if args.html_only:
-        generate_html(bench_dir, cases_map, size_table, gpu_info)
-        return
-
-    daemon_bin = find_repo_binary("h3_stream_daemon", args.daemon_bin, gpu_info)
-    bundle = resolve_bundle(h3_models, variant=args.variant, vae="full")
+    bundle = resolve_bundle(h3_models, variant=variant, vae=vae_kind)
     math_mode = "nvfp4" if "nvfp4" in bundle.dit.name.lower() else "int8"
     tok = configure_tokenizer(Tokenizer.from_file(str(bundle.tokenizer)))
-    print(
-        f"36L vs FAST8 A/B on {gpu_info['name']} ({gpu_info['sm']}) | "
-        f"DiT={bundle.dit.name} ({math_mode}) | VAE={bundle.video_vae.name} | TE={bundle.text_encoder.name}",
-        flush=True,
-    )
-
-    out_36l = bench_dir / "outputs" / "h3_36l"
-    raw_root = bench_dir / "scratch_h3_36l"
+    tag = "24L" if vae_kind == "sol24" else "36L"
+    out_dir = bench_dir / "outputs" / ("h3_sol24" if vae_kind == "sol24" else "h3_36l")
+    raw_root = bench_dir / ("scratch_h3_sol24" if vae_kind == "sol24" else "scratch_h3_36l")
     cond_cache = bench_dir / "h3_cond_cache"
-    out_36l.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     raw_root.mkdir(parents=True, exist_ok=True)
     cond_cache.mkdir(parents=True, exist_ok=True)
 
+    print(
+        f"[{tag}] A/B on {gpu_info['name']} ({gpu_info['sm']}) | "
+        f"DiT={bundle.dit.name} ({math_mode}) | VAE={bundle.video_vae.name} | TE={bundle.text_encoder.name}",
+        flush=True,
+    )
     nvml = NvmlSampler(0)
     daemon = H3DaemonClient(daemon_bin)
     warmup_done = False
@@ -410,10 +404,10 @@ def main() -> None:
             done_idx += 1
             short_side = int(sz)
             w, h = size_table[cid][sz]
-            out_mp4 = out_36l / cid / f"{sz}.mp4"
+            out_mp4 = out_dir / cid / f"{sz}.mp4"
             out_json = out_mp4.with_suffix(".json")
-            if not args.force and out_mp4.is_file() and out_json.is_file() and out_mp4.stat().st_size > 10000:
-                print(f"[SKIP {done_idx}/{total}] {cid} {sz}", flush=True)
+            if not force and out_mp4.is_file() and out_json.is_file() and out_mp4.stat().st_size > 10000:
+                print(f"[SKIP {tag} {done_idx}/{total}] {cid} {sz}", flush=True)
                 continue
 
             ref_max_px = 262144 if short_side <= 384 else 458752
@@ -448,7 +442,6 @@ def main() -> None:
             raw_dir = raw_root / cid / sz
             raw_dir.mkdir(parents=True, exist_ok=True)
             budget = h3_stream_vram_budget(short_side, w, h, nvml.total_mib)
-            # Full 36L VAE holds ~2.3 GiB FP8 weights; leave extra 1.5 GiB headroom on 24 GiB GPUs.
             dit_cache = min(budget["dit_weight_cache_mib"], 8192 if nvml.total_mib < 28000 else 12288)
             dit_reserve = max(budget["dit_weight_cache_reserve_mib"], 7168 if nvml.total_mib < 28000 else 5632)
             prompt_sig = hashlib.sha1(c["h3_prompt"].strip().encode("utf-8")).hexdigest()[:6]
@@ -541,9 +534,9 @@ def main() -> None:
                 "status": "passed",
                 "gpu_name": gpu_info["name"],
                 "gpu_sm": gpu_info["sm"],
-                "engine": "realita-h3-36l",
-                "vae": "full-36L-fp8-sage",
-                "cas_strength": 0.28,
+                "engine": f"realita-h3-{vae_kind}",
+                "vae": "sol-24L-fp8-sage" if vae_kind == "sol24" else "full-36L-fp8-sage",
+                "cas_strength": 0.25 if vae_kind == "sol24" else 0.28,
                 "case_id": cid,
                 "size_label": sz,
                 "output_size": [w, h],
@@ -570,7 +563,7 @@ def main() -> None:
             }
             out_json.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(
-                f"[36L {done_idx:2d}/{total}] {cid:<18s} {sz} ({w}x{h}) | "
+                f"[{tag} {done_idx:2d}/{total}] {cid:<18s} {sz} ({w}x{h}) | "
                 f"gen={gen_s:5.2f}s ({fps:5.2f} fps, steady={rep['steady_chunk_fps']:5.2f}) | "
                 f"dit={dit_s:4.2f}s vae={vae_s:4.2f}s drain={vae_drain_s:4.2f}s | "
                 f"vram={peak_mib/1024:5.2f}G lap={lap:6.1f} ten={ten:5.0f} hit={rep['session_cache_hit']}",
@@ -579,6 +572,35 @@ def main() -> None:
 
     daemon.stop()
     nvml.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--benchmark-dir", type=Path, default=default_benchmark_dir())
+    ap.add_argument("--h3-models", type=Path, default=default_h3_models())
+    ap.add_argument("--daemon-bin", type=Path, default=None)
+    ap.add_argument("--variant", default="nvfp4-auto")
+    ap.add_argument("--vaes", default="sol24,full", help="Comma-separated VAE passes to run: sol24,full")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--html-only", action="store_true", help="Only regenerate realita_36l_vs_fast8.html")
+    args = ap.parse_args()
+
+    bench_dir = args.benchmark_dir.expanduser().resolve()
+    h3_models = args.h3_models.expanduser().resolve()
+    cases_map = {c["id"]: c for c in json.loads((bench_dir / "cases_manifest.json").read_text(encoding="utf-8"))}
+    size_table = json.loads((bench_dir / "size_table.json").read_text(encoding="utf-8"))
+    gpu_info = detect_gpu_info()
+
+    if not args.html_only:
+        daemon_bin = find_repo_binary("h3_stream_daemon", args.daemon_bin, gpu_info)
+        for vae_kind in [v.strip() for v in args.vaes.split(",") if v.strip()]:
+            if vae_kind == "sol24":
+                b = resolve_bundle(h3_models, variant=args.variant, vae="sol24")
+                if "24l" not in b.video_vae.name.lower() and "sol_h3" not in b.video_vae.name.lower():
+                    print("[WARN] Sol-24L VAE weight not found under vae/; skipping sol24 pass.", flush=True)
+                    continue
+            run_vae_pass(bench_dir, h3_models, daemon_bin, args.variant, vae_kind, cases_map, size_table, gpu_info, args.force)
+
     generate_html(bench_dir, cases_map, size_table, gpu_info)
 
 

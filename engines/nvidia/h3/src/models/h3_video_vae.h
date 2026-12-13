@@ -48,6 +48,7 @@ public:
     // ImageNet denorm, and FP32->UINT8 packing on GPU to avoid 50MB FP32 D2H copies.
     Tensor decode_streaming_window_rgb24(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames);
     bool is_fast_decoder() const { return fast_decoder_; }
+    bool is_sol_noncausal_decoder() const { return sol_noncausal_decoder_; }
     // RGB CPU float [H,W,3] in [0,1] -> posterior mean [1,H/16,W/16,24].
     Tensor encode_image(const Tensor& rgb, bool sample_posterior = false);
     Tensor encode_image_chunk(const Tensor& normalized_nchw, bool moments = false);
@@ -57,6 +58,7 @@ private:
     Tensor sample_reference(const Tensor& moments);
     SafetensorsLoader weights_;
     bool fast_decoder_ = false;
+    bool sol_noncausal_decoder_ = false;
     int decoder_blocks_ = 36;
     int decode_tile_size_ = 16;
     bool fp16_gemm_ = false;
@@ -68,6 +70,8 @@ private:
     std::unordered_map<uint64_t, Tensor> rope_pos_cache_;
     const Tensor& get_rope_inv_gpu();
     const Tensor& get_rope_positions_gpu(int t, int h, int w);
+    const Tensor& get_sol_rope_positions_gpu(int t, int h, int w, int nb, bool odd_layer);
+    Tensor decode_sol_noncausal_gpu(const Tensor& latents_gpu, bool finalize);
     bool host_preload_mapped_ = false;
     size_t host_preload_mapped_page_bytes_ = 0;
     size_t host_preload_bytes_ = 0, host_preload_remaining_bytes_ = 0, host_preload_hits_ = 0;
@@ -75,6 +79,8 @@ private:
         int t = 0, h = 0, w = 0, tokens = 0;
         Tensor positions, inv;
         Tensor norm_bf16, qkv_bf16, q_bf16, k_bf16, v_bf16, branch_bf16, ff_bf16, act_bf16;
+        Tensor sol_attended_bf16, sol_wq, sol_wk, sol_wv;
+        int sol_win_cap = 0;
         std::unordered_map<std::string, std::pair<Tensor, float>> fp8_weights;
     } fast_scratch_;
     Tensor load_weight(const std::string& name);

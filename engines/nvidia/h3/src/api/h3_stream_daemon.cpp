@@ -314,7 +314,14 @@ public:
     void start(int device_id) {
         if (started_) return;
         device_id_ = device_id;
-        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        int least_prio = 0, greatest_prio = 0;
+        cudaError_t st = cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+        if (st == cudaSuccess && least_prio != greatest_prio) {
+            st = cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, least_prio);
+        } else {
+            st = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+        }
+        if (st != cudaSuccess) {
             throw std::runtime_error("Failed to create non-blocking async VAE CUDA stream");
         }
         started_ = true;

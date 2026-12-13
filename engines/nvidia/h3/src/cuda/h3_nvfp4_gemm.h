@@ -180,4 +180,69 @@ Tensor h3_svdquant_linear_nvfp4_sm120_tc(const Tensor& input,
                                          const Tensor& bias,
                                          bool use_h16);
 
+// ============================================================================
+// SM 8.0 / SM 8.9 (RTX 4090) SVDQuant-r32 W4A8 INT8 Tensor Core path
+// ============================================================================
+
+// Single-pass SmoothQuant (+ optional Block-16 Hadamard) + per-row INT8 quantization.
+// Simultaneously writes unsmoothed BF16 [M, K] into `x_bf16_out` (if non-null) for rank-32 LoRA.
+void h3_smooth_quantize_s8_rowwise(const Tensor& input, const Tensor& inv_smooth_bf16,
+                                   Tensor& x_i8, Tensor& x_row_scale,
+                                   bool use_h16, Tensor* x_bf16_out = nullptr);
+
+// Fused RMSNorm + AdaLN Modulate + SmoothQuant (+ optional H16) + per-row INT8 quantization.
+void h3_rms_modulate_smooth_s8_rowwise(const Tensor& input, const Tensor& norm_weight,
+                                       const Tensor& mods, const Tensor& indices, int mod_offset,
+                                       const Tensor& inv_smooth_bf16,
+                                       Tensor& x_i8, Tensor& x_row_scale,
+                                       bool use_h16, Tensor& x_bf16_out);
+
+// Fused BF16 FC1 -> bias + SwiGLU + SmoothQuant (+ optional H16) + per-row INT8 quantization.
+void h3_bf16_swiglu_smooth_s8_rowwise(const void* fc1_bf16, const Tensor& fc1_bias,
+                                      int m, int inner_k,
+                                      const Tensor& inv_smooth_bf16,
+                                      Tensor& x_i8_out, Tensor& x_row_scale_out,
+                                      bool use_h16, Tensor& x_bf16_out);
+
+// Dequantizes INT32 [m_pad, N] GEMM output into reusable BF16 scratch [m_pad, N] (for LoRA + BF16 epilogue).
+void* h3_dequant_i32_to_bf16_raw(const int32_t* src_i32, const Tensor& x_row_scale,
+                                 const Tensor& w_row_scale, int m, int n);
+
+// Standalone SM80/SM89 SVDQuant-r32 W4A8 INT8 TC linear (returns FP32 [M, N]).
+Tensor h3_svdquant_linear_nvfp4_int8_tc(const Tensor& input,
+                                        const Tensor& inv_smooth_bf16,
+                                        const Tensor& lora_down_bf16,
+                                        const Tensor& lora_up_bf16,
+                                        const Tensor& packed_weight,
+                                        const Tensor& block_scales_fp8,
+                                        float global_scale,
+                                        const Tensor& bias,
+                                        bool use_h16,
+                                        const Tensor* cached_inv_row_max = nullptr,
+                                        const Tensor* cached_w_row_scale = nullptr);
+
+// ============================================================================
+// Sol-H3-VAE (24-layer non-causal shifted-window ViT decoder) GPU helpers
+// ============================================================================
+
+// Gathers Q/K/V valid box [t0..t1) x [y0..y1) x [x0..x1) + global tokens of blocks b0 (and optional b1 != b0)
+// from [32, n_tokens, 64] BF16 into contiguous [32, n_seq, 64] BF16 on current_cuda_stream().
+void h3_sol_gather_window_qkv(const Tensor& q_all, const Tensor& k_all, const Tensor& v_all,
+                              Tensor& q_win, Tensor& k_win, Tensor& v_win,
+                              int H, int W, int count,
+                              int t0, int t_len, int y0, int y_len, int x0, int x_len,
+                              int b0, int b1, int global_S);
+
+// Scatters first n_win rows of window output [n_seq, 2048] BF16 into attended [n_tokens, 2048] BF16.
+void h3_sol_scatter_window_out(const Tensor& win_out, Tensor& attended_all,
+                               int H, int W,
+                               int t0, int t_len, int y0, int y_len, int x0, int x_len);
+
+// Exact FP32 online-softmax attention for global tokens [count + b*S .. +S) attending to
+// block tokens [bt0*H*W .. bt1*H*W) + own global tokens [count + b*S .. +S), writing BF16 into attended_all.
+void h3_sol_global_attn_bf16(const Tensor& q_all, const Tensor& k_all, const Tensor& v_all,
+                             Tensor& attended_all,
+                             int b_tok_start, int b_tok_count,
+                             int g_start, int global_S);
+
 } // namespace h3::cuda

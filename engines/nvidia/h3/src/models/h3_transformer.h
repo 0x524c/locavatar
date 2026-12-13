@@ -178,6 +178,22 @@ private:
     std::unordered_map<std::string, Tensor> host_weights_;
     size_t host_cache_budget_ = 0, host_cache_bytes_ = 0;
     size_t host_cache_hits_ = 0, host_cache_reads_ = 0;
+    // Tier-2 pinned host RAM warm cache + 2-slot async DMA prefetch stream for GPU-cache-overflow weights.
+    std::unordered_map<std::string, Tensor> pinned_host_weights_;
+    size_t pinned_host_budget_ = size_t(12) << 30;
+    size_t pinned_host_bytes_ = 0, pinned_host_hits_ = 0;
+    void* h2d_stream_ = nullptr;
+    struct LinearPrefetchSlot {
+        std::string key;
+        Tensor device;
+        void* ready_event = nullptr;
+        bool valid = false;
+    };
+    std::array<LinearPrefetchSlot, 2> linear_slots_{};
+    int next_linear_slot_ = 0;
+    void ensure_h2d_stream();
+    void clear_linear_slots();
+    void prefetch_linear_weight(const std::string& key);
     // Scalar metadata is tiny but otherwise reopens the safetensors file on
     // every projection/LoRA application. Cache only validated values; this
     // does not retain model payloads or change arithmetic.

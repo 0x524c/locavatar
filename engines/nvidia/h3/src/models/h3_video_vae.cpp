@@ -34,22 +34,34 @@ Tensor pack_reference_moments(const Tensor& input, int t, int h, int w) {
 }
 }
 H3VideoVAE::H3VideoVAE(const std::string& path) {
-    if (!weights_.load(path) || weights_.tensor_shape("decoder.proj_out.weight") != std::vector<int64_t>{3072, 2048})
-        throw std::runtime_error("Expected MiniMax H3 Video VAE or FastH3 fast-8L decoder");
-    fast_decoder_ = weights_.has_tensor("decoder.proj_in.weight");
-    if (fast_decoder_) {
-        if (!weights_.has_tensor("decoder.transformer_blocks.7.ff.net.2.weight") ||
-            weights_.tensor_shape("decoder.transformer_blocks.7.ff.net.2.weight") != std::vector<int64_t>{2048, 8192})
-            throw std::runtime_error("Invalid FastH3 fast-8L decoder");
-        decoder_blocks_ = 8;
+    if (!weights_.load(path))
+        throw std::runtime_error("Failed to load H3 Video VAE: " + path);
+    if (weights_.has_tensor("proj_out.weight") &&
+        weights_.tensor_shape("proj_out.weight") == std::vector<int64_t>{3072, 2048} &&
+        weights_.has_tensor("blocks.23.ff.w2.weight") &&
+        weights_.tensor_shape("blocks.23.ff.w2.weight") == std::vector<int64_t>{2048, 8192}) {
+        sol_noncausal_decoder_ = true;
+        fast_decoder_ = false;
+        decoder_blocks_ = 24;
+    } else if (weights_.has_tensor("decoder.proj_out.weight") &&
+               weights_.tensor_shape("decoder.proj_out.weight") == std::vector<int64_t>{3072, 2048}) {
+        fast_decoder_ = weights_.has_tensor("decoder.proj_in.weight");
+        if (fast_decoder_) {
+            if (!weights_.has_tensor("decoder.transformer_blocks.7.ff.net.2.weight") ||
+                weights_.tensor_shape("decoder.transformer_blocks.7.ff.net.2.weight") != std::vector<int64_t>{2048, 8192})
+                throw std::runtime_error("Invalid FastH3 fast-8L decoder");
+            decoder_blocks_ = 8;
+        } else {
+            if (!weights_.has_tensor("decoder.transformer_blocks.35.ff.w2.weight") ||
+                weights_.tensor_shape("decoder.transformer_blocks.35.ff.w2.weight") != std::vector<int64_t>{2048, 8192})
+                throw std::runtime_error("Expected MiniMax H3 FP16 Video VAE");
+        }
     } else {
-        if (!weights_.has_tensor("decoder.transformer_blocks.35.ff.w2.weight") ||
-            weights_.tensor_shape("decoder.transformer_blocks.35.ff.w2.weight") != std::vector<int64_t>{2048, 8192})
-            throw std::runtime_error("Expected MiniMax H3 FP16 Video VAE");
+        throw std::runtime_error("Expected MiniMax H3 Video VAE (36L), FastH3 (8L), or Sol-H3-VAE (24L)");
     }
-    // The decoder's compact FP16 weights fit alongside activations on the
-    // 4090. Retain them across spatial/time tiles, avoiding repeated PCIe IO.
-    cache_weights_=std::string(cuda::linear_math_mode())!="fp32";
+    // The decoder's compact FP16/FP8 weights fit alongside activations on the
+    // 4090/5090. Retain them across spatial/time tiles, avoiding repeated PCIe IO.
+    cache_weights_ = std::string(cuda::linear_math_mode()) != "fp32";
 }
 void H3VideoVAE::set_decode_tile_size(int latent_pixels) {
     if (latent_pixels < 16 || latent_pixels > 256 || latent_pixels % 16)
@@ -60,7 +72,7 @@ void H3VideoVAE::prepare_decoder_host_weights(size_t budget_bytes,
         const std::function<void(size_t)>& progress) {
     if (!device_weights_.empty() || !host_weights_.empty() || host_preload_bytes_)
         throw std::logic_error("VAE host preparation requires a fresh decoder");
-    if (!budget_bytes || fast_decoder_) return;
+    if (!budget_bytes || fast_decoder_ || sol_noncausal_decoder_) return;
     std::vector<std::string> names = {"post_quant_conv.weight", "decoder.x_embedder.weight"};
     for (int i = 0; i < decoder_blocks_; ++i)
         for (const auto* suffix : {"attn.to_qkv.weight", "attn.to_out.weight", "ff.w1.weight", "ff.w2.weight"})
@@ -127,6 +139,12 @@ void H3VideoVAE::prepare_decoder_host_weights(size_t budget_bytes,
     host_preload_bytes_ = host_preload_remaining_bytes_ = loaded;
 }
 std::string H3VideoVAE::map_name(const std::string& name) const {
+    if (sol_noncausal_decoder_) {
+        std::string out = name;
+        if (out.rfind("decoder.", 0) == 0) out.erase(0, 8);
+        if (out.rfind("transformer_blocks.", 0) == 0) out.replace(0, 19, "blocks.");
+        return out;
+    }
     if (!fast_decoder_) return name;
     if (name == "decoder.x_embedder.weight") return "decoder.proj_in.weight";
     if (name == "decoder.x_embedder.bias") return "decoder.proj_in.bias";
@@ -175,7 +193,7 @@ Tensor H3VideoVAE::load_float(const std::string& name) {
     const auto key=name+":float";
     if(cache_weights_) {auto it=device_weights_.find(key);if(it!=device_weights_.end())return it->second;}
     Tensor value;
-    if (fast_decoder_ && (name == "latents_mean" || name == "latents_std") && !weights_.has_tensor(name)) {
+    if ((fast_decoder_ || sol_noncausal_decoder_) && (name == "latents_mean" || name == "latents_std") && !weights_.has_tensor(name)) {
         static const float mean[24] = {0.85791015625f,-0.96044921875f,1.06640625f,-0.5087890625f,-0.272705078125f,-1.3671875f,-0.25537109375f,-0.26904296875f,-0.53759765625f,-0.046417236328125f,0.66552734375f,0.1968994140625f,-0.5458984375f,-0.403564453125f,-0.23681640625f,0.25927734375f,-0.30126953125f,0.2113037109375f,-1.12109375f,0.358154296875f,-0.042236328125f,0.260498046875f,0.2286376953125f,0.70556640625f};
         static const float std[24] = {1.22265625f,1.2763671875f,1.68359375f,1.7548828125f,1.5634765625f,2.193359375f,0.96533203125f,1.056640625f,0.841796875f,0.77294921875f,1.8955078125f,0.94677734375f,0.7998046875f,0.449951171875f,0.7197265625f,0.69384765625f,2.9609375f,2.76953125f,3.048828125f,2.109375f,3.275390625f,3.162109375f,2.28125f,2.61328125f};
         value = Tensor({24}, DataType::FP32, Backend::CPU);
@@ -397,6 +415,34 @@ const Tensor& H3VideoVAE::get_rope_positions_gpu(int t, int h, int w) {
     return inserted->second;
 }
 
+const Tensor& H3VideoVAE::get_sol_rope_positions_gpu(int t, int h, int w, int nb, bool odd_layer) {
+    const uint64_t key = (uint64_t(odd_layer ? 3u : 2u) << 56) |
+                         (uint64_t(uint32_t(t)) << 32) | (uint64_t(uint16_t(h)) << 16) | uint64_t(uint16_t(w));
+    auto it = rope_pos_cache_.find(key);
+    if (it != rope_pos_cache_.end()) return it->second;
+    const int count = t * h * w;
+    const int s = odd_layer ? 8 : 0;
+    const int st = odd_layer ? 2 : 0;
+    Tensor positions = zeros({count + nb * 5, 3}, DataType::FP32, Backend::CPU);
+    auto* pos = static_cast<float*>(positions.data());
+    constexpr double two_pi = 6.28318530717958647692;
+    for (int ft = 0; ft < t; ++ft) {
+        const double pt = (2.0 * (((ft + st) % 5) + 0.5) / 5.0 - 1.0) * two_pi;
+        for (int y = 0; y < h; ++y) {
+            const double py = (2.0 * (((y + s) % 16) + 0.5) / 16.0 - 1.0) * two_pi;
+            for (int x = 0; x < w; ++x) {
+                const double px = (2.0 * (((x + s) % 16) + 0.5) / 16.0 - 1.0) * two_pi;
+                const int row = (ft * h + y) * w + x;
+                pos[row * 3] = float(pt);
+                pos[row * 3 + 1] = float(py);
+                pos[row * 3 + 2] = float(px);
+            }
+        }
+    }
+    auto [inserted, _] = rope_pos_cache_.emplace(key, positions.to_cuda());
+    return inserted->second;
+}
+
 namespace {
 inline uint16_t float_to_bf16_rn(float f) {
     uint32_t u = 0;
@@ -531,10 +577,10 @@ void H3VideoVAE::warmup_decoder_weights(int latent_t, int tile_h, int tile_w) {
             const std::string b_key = prefix + ".attn.fused_qkv.bias:float";
             if (!device_weights_.count(b_key)) {
                 device_weights_[b_key] = deinterleave_qkv_bias_fp32_cuda(
-                    weights_.get_tensor_as_float(prefix + ".attn.to_qkv.bias"));
+                    weights_.get_tensor_as_float(map_name(prefix + ".attn.to_qkv.bias")));
             }
             if (!fast_scratch_.fp8_weights.count(w_key) && !device_weights_.count(w_key)) {
-                auto qkv_bf16 = deinterleave_qkv_weight_bf16_cuda(weights_.get_tensor(prefix + ".attn.to_qkv.weight"));
+                auto qkv_bf16 = deinterleave_qkv_weight_bf16_cuda(weights_.get_tensor(map_name(prefix + ".attn.to_qkv.weight")));
                 warm_fp8_or_bf16(w_key, qkv_bf16);
             }
         } else {
@@ -573,7 +619,200 @@ void H3VideoVAE::warmup_decoder_weights(int latent_t, int tile_h, int tile_w) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+Tensor H3VideoVAE::decode_sol_noncausal_gpu(const Tensor& latents_gpu, bool finalize) {
+    if (latents_gpu.backend() != Backend::CUDA || latents_gpu.dtype() != DataType::FP32 ||
+        latents_gpu.ndim() != 4 || latents_gpu.size(3) != 24 || !latents_gpu.is_contiguous())
+        throw std::invalid_argument("Sol-H3-VAE expects contiguous CUDA FP32 [T,H,W,24]");
+    const int t = static_cast<int>(latents_gpu.size(0));
+    const int h = static_cast<int>(latents_gpu.size(1));
+    const int w = static_cast<int>(latents_gpu.size(2));
+    const int count = t * h * w;
+    const int nb = (t + 4) / 5;
+    constexpr int S = 5;
+    const int n_tokens = count + nb * S;
+    const int n_pad = (n_tokens + 15) & ~15;
+
+    auto rows = latents_gpu.reshape({count, 24});
+    rows = cuda::channel_affine(rows, load_float("latents_std"), load_float("latents_mean"));
+    rows = project(rows, "post_quant_conv");
+    rows = project(rows, "decoder.x_embedder");
+    auto registers = load_float("decoder.register_tokens");
+    Tensor hidden = zeros({n_tokens, 2048}, DataType::FP32, Backend::CUDA);
+    copy_cuda(hidden.data(), rows.data(), rows.size_bytes());
+    for (int b = 0; b < nb; ++b) {
+        copy_cuda(static_cast<float*>(hidden.data()) + int64_t(count + b * S) * 2048,
+                  registers.data(), registers.size_bytes());
+    }
+    rows = Tensor();
+    registers = Tensor();
+
+    const Tensor& inv = get_rope_inv_gpu();
+    const Tensor& pos_even = get_sol_rope_positions_gpu(t, h, w, nb, false);
+    const Tensor& pos_odd = get_sol_rope_positions_gpu(t, h, w, nb, true);
+
+    auto& fs = fast_scratch_;
+    if (fs.tokens != n_tokens || !fs.ff_bf16.data() || !fs.sol_attended_bf16.data()) {
+        fs.tokens = n_tokens;
+        fs.norm_bf16 = Tensor({n_tokens, 2048}, DataType::BF16, Backend::CUDA);
+        fs.qkv_bf16 = Tensor({n_pad, 6144}, DataType::BF16, Backend::CUDA);
+        fs.q_bf16 = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+        fs.k_bf16 = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+        fs.v_bf16 = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+        fs.sol_attended_bf16 = Tensor({n_tokens, 2048}, DataType::BF16, Backend::CUDA);
+        fs.branch_bf16 = Tensor({n_pad, 2048}, DataType::BF16, Backend::CUDA);
+        fs.ff_bf16 = Tensor({n_pad, 16384}, DataType::BF16, Backend::CUDA);
+        fs.act_bf16 = Tensor({n_tokens, 8192}, DataType::BF16, Backend::CUDA);
+    }
+    const int max_win_seq = 5 * 16 * 16 + 2 * S;
+    if (fs.sol_win_cap < max_win_seq) {
+        fs.sol_win_cap = max_win_seq;
+        fs.sol_wq = Tensor({int64_t(32) * max_win_seq * 64}, DataType::BF16, Backend::CUDA);
+        fs.sol_wk = Tensor({int64_t(32) * max_win_seq * 64}, DataType::BF16, Backend::CUDA);
+        fs.sol_wv = Tensor({int64_t(32) * max_win_seq * 64}, DataType::BF16, Backend::CUDA);
+    }
+    static const bool disable_vae_sage = []() {
+        const char* e = std::getenv("H3_DISABLE_VAE_SAGE");
+        return e && e[0] == '1';
+    }();
+    const bool use_sage = !disable_vae_sage && std::string(cuda::attention_backend()) == "sage-int8";
+    const bool use_fp8 = cache_weights_ && cuda::h3_fp8_vae_gemm_available();
+
+    auto load_fp8_w = [&](const std::string& key, const Tensor& w_bf16) -> const std::pair<Tensor, float>& {
+        auto it = fs.fp8_weights.find(key);
+        if (it != fs.fp8_weights.end()) return it->second;
+        Tensor w_fp8;
+        float sc = 1.0f;
+        cuda::h3_quantize_bf16_to_fp8_weight(w_bf16, w_fp8, sc);
+        device_weights_.erase(key);
+        return fs.fp8_weights.emplace(key, std::make_pair(std::move(w_fp8), sc)).first->second;
+    };
+    auto run_gemm = [&](const Tensor& x_bf16, const std::string& w_key, const std::function<Tensor()>& load_w, Tensor& out_pad) {
+        if (use_fp8) {
+            auto it = fs.fp8_weights.find(w_key);
+            if (it != fs.fp8_weights.end()) {
+                cuda::h3_bf16_x_fp8_gemm_into(x_bf16, it->second.first, it->second.second, out_pad);
+                return;
+            }
+            const auto& [w_fp8, sc] = load_fp8_w(w_key, load_w());
+            cuda::h3_bf16_x_fp8_gemm_into(x_bf16, w_fp8, sc, out_pad);
+        } else {
+            cuda::h3_bf16_gemm_into(x_bf16, load_w(), out_pad);
+        }
+    };
+
+    Tensor qkv_view = fs.qkv_bf16.slice_first_dim(0, n_tokens);
+    Tensor branch_view = fs.branch_bf16.slice_first_dim(0, n_tokens);
+    Tensor ff_view = fs.ff_bf16.slice_first_dim(0, n_tokens);
+
+    for (int li = 0; li < decoder_blocks_; ++li) {
+        const auto prefix = "decoder.transformer_blocks." + std::to_string(li);
+        const std::string w_key = prefix + ".attn.fused_qkv.weight";
+        const std::string b_key = prefix + ".attn.fused_qkv.bias:float";
+        Tensor qkv_b;
+        auto bi = cache_weights_ ? device_weights_.find(b_key) : device_weights_.end();
+        if (bi != device_weights_.end()) {
+            qkv_b = bi->second;
+        } else {
+            qkv_b = deinterleave_qkv_bias_fp32_cuda(weights_.get_tensor_as_float(map_name(prefix + ".attn.to_qkv.bias")));
+            if (cache_weights_) device_weights_[b_key] = qkv_b;
+        }
+        auto load_qkv_w = [&]() -> Tensor {
+            auto wi = cache_weights_ ? device_weights_.find(w_key) : device_weights_.end();
+            if (wi != device_weights_.end()) return wi->second;
+            auto qkv_w = deinterleave_qkv_weight_bf16_cuda(weights_.get_tensor(map_name(prefix + ".attn.to_qkv.weight")));
+            if (cache_weights_ && !use_fp8) device_weights_[w_key] = qkv_w;
+            return qkv_w;
+        };
+        auto load_bf16_w = [&](const std::string& wk) -> Tensor {
+            auto wi = cache_weights_ ? device_weights_.find(wk) : device_weights_.end();
+            if (wi != device_weights_.end() && wi->second.dtype() == DataType::BF16) return wi->second;
+            auto w_bf16 = tensor_to_bf16_cuda(weights_.get_tensor(map_name(wk)));
+            if (cache_weights_ && !use_fp8) device_weights_[wk] = w_bf16;
+            return w_bf16;
+        };
+
+        // 1. RMSNorm1 + QKV FP8 GEMM + QK-RMSNorm + Window-Local MRoPE
+        cuda::h3_rms_norm_to_bf16(hidden, load_float(prefix + ".norm1.weight"), fs.norm_bf16);
+        run_gemm(fs.norm_bf16, w_key, load_qkv_w, fs.qkv_bf16);
+        cuda::h3_vae_prepare_qkv_bf16(qkv_view, qkv_b, inv, (li % 2 ? pos_odd : pos_even), fs.q_bf16, fs.k_bf16, fs.v_bf16);
+
+        // 2. Shifted 5x16x16 Window Attention (compact valid tokens + overlapped block global tokens -> zero mask!)
+        const int s = (li % 2) ? 8 : 0;
+        const int st = (li % 2) ? 2 : 0;
+        const int nt = (t + st + 4) / 5;
+        const int nh = (h + s + 15) / 16;
+        const int nw = (w + s + 15) / 16;
+        for (int it = 0; it < nt; ++it) {
+            const int t0 = std::max(0, it * 5 - st);
+            const int t1 = std::min(t, (it + 1) * 5 - st);
+            const int t_len = t1 - t0;
+            if (t_len <= 0) continue;
+            const int b0 = t0 / 5;
+            const int b1 = (t1 - 1) / 5;
+            const int n_glob = (b1 == b0) ? S : (2 * S);
+            for (int iy = 0; iy < nh; ++iy) {
+                const int y0 = std::max(0, iy * 16 - s);
+                const int y1 = std::min(h, (iy + 1) * 16 - s);
+                const int y_len = y1 - y0;
+                if (y_len <= 0) continue;
+                for (int ix = 0; ix < nw; ++ix) {
+                    const int x0 = std::max(0, ix * 16 - s);
+                    const int x1 = std::min(w, (ix + 1) * 16 - s);
+                    const int x_len = x1 - x0;
+                    if (x_len <= 0) continue;
+                    const int n_win = t_len * y_len * x_len;
+                    const int n_seq = n_win + n_glob;
+                    const int64_t qkv_elems = int64_t(32) * n_seq * 64;
+                    Tensor wq = fs.sol_wq.slice_first_dim(0, qkv_elems).reshape({32, n_seq, 64});
+                    Tensor wk = fs.sol_wk.slice_first_dim(0, qkv_elems).reshape({32, n_seq, 64});
+                    Tensor wv = fs.sol_wv.slice_first_dim(0, qkv_elems).reshape({32, n_seq, 64});
+                    cuda::h3_sol_gather_window_qkv(
+                        fs.q_bf16, fs.k_bf16, fs.v_bf16, wq, wk, wv,
+                        h, w, count, t0, t_len, y0, y_len, x0, x_len, b0, b1, S);
+                    Tensor win_out = (use_sage && n_seq >= 256)
+                        ? cuda::sage_attention_heads_bf16_output(wq, wk, wv)
+                        : cuda::flash_attention_heads_bf16_output(wq, wk, wv);
+                    cuda::h3_sol_scatter_window_out(win_out, fs.sol_attended_bf16, h, w, t0, t_len, y0, y_len, x0, x_len);
+                }
+            }
+        }
+        // 3. Per-block Global Token Attention (5 global queries attending to entire native 5-latent block + self)
+        for (int b = 0; b < nb; ++b) {
+            const int bt0 = b * 5;
+            const int bt1 = std::min(t, (b + 1) * 5);
+            cuda::h3_sol_global_attn_bf16(
+                fs.q_bf16, fs.k_bf16, fs.v_bf16, fs.sol_attended_bf16,
+                bt0 * h * w, (bt1 - bt0) * h * w, count + b * S, S);
+        }
+
+        // 4. OutProj + Scaled Residual 1 + FFN (RMSNorm2 -> w1 -> SwiGLU -> w2) + Scaled Residual 2
+        const std::string out_w_key = prefix + ".attn.to_out.weight";
+        run_gemm(fs.sol_attended_bf16, out_w_key, [&]() { return load_bf16_w(out_w_key); }, fs.branch_bf16);
+        cuda::h3_scaled_residual_bias_bf16_inplace(
+            hidden, branch_view, load_float(prefix + ".attn.to_out.bias"), load_float(prefix + ".scale1"));
+
+        cuda::h3_rms_norm_to_bf16(hidden, load_float(prefix + ".norm2.weight"), fs.norm_bf16);
+        const std::string w1_key = prefix + ".ff.w1.weight";
+        run_gemm(fs.norm_bf16, w1_key, [&]() { return load_bf16_w(w1_key); }, fs.ff_bf16);
+        cuda::h3_swiglu_bias_bf16(ff_view, load_float(prefix + ".ff.w1.bias"), fs.act_bf16, false);
+        const std::string w2_key = prefix + ".ff.w2.weight";
+        run_gemm(fs.act_bf16, w2_key, [&]() { return load_bf16_w(w2_key); }, fs.branch_bf16);
+        cuda::h3_scaled_residual_bias_bf16_inplace(
+            hidden, branch_view, load_float(prefix + ".ff.w2.bias"), load_float(prefix + ".scale2"));
+    }
+
+    auto normalized = ops::layer_norm(hidden.slice_first_dim(0, count),
+        load_float("decoder.norm_out.weight"), load_float("decoder.norm_out.bias"), 1e-5f);
+    hidden = Tensor();
+    auto patches = project(normalized, "decoder.proj_out");
+    normalized = Tensor();
+    return cuda::vae_unpatchify_pixels(patches, t, h, w, finalize);
+}
+
 Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress, bool finalize) {
+    if (sol_noncausal_decoder_) {
+        return decode_sol_noncausal_gpu(latents, finalize);
+    }
     if (latents.backend() != Backend::CUDA || latents.dtype() != DataType::FP32 || latents.ndim() != 4 ||
         latents.size(3) != 24 || latents.size(0) < 1 || latents.size(1) < 1 || latents.size(2) < 1 || !latents.is_contiguous())
         throw std::invalid_argument("VAE expects CUDA FP32 [T,H,W,24] latents");
@@ -682,7 +921,7 @@ Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress,
                 copy_cuda(static_cast<char*>(qkv_b.data()) + 2 * b_bytes, bv.data(), b_bytes);
                 if (cache_weights_) device_weights_[b_key] = qkv_b;
             } else {
-                qkv_b = deinterleave_qkv_bias_fp32_cuda(weights_.get_tensor_as_float(prefix + ".attn.to_qkv.bias"));
+                qkv_b = deinterleave_qkv_bias_fp32_cuda(weights_.get_tensor_as_float(map_name(prefix + ".attn.to_qkv.bias")));
                 if (cache_weights_) device_weights_[b_key] = qkv_b;
             }
             auto load_qkv_w = [&]() -> Tensor {
@@ -699,7 +938,7 @@ Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress,
                     copy_cuda(static_cast<char*>(qkv_w.data()) + w_bytes, wk.data(), w_bytes);
                     copy_cuda(static_cast<char*>(qkv_w.data()) + 2 * w_bytes, wv.data(), w_bytes);
                 } else {
-                    qkv_w = deinterleave_qkv_weight_bf16_cuda(weights_.get_tensor(prefix + ".attn.to_qkv.weight"));
+                    qkv_w = deinterleave_qkv_weight_bf16_cuda(weights_.get_tensor(map_name(prefix + ".attn.to_qkv.weight")));
                 }
                 if (cache_weights_ && !use_fp8) device_weights_[w_key] = qkv_w;
                 return qkv_w;
@@ -878,6 +1117,9 @@ Tensor H3VideoVAE::decode_streaming_window(const Tensor& window_7, Tensor& overl
 }
 
 Tensor H3VideoVAE::decode_tiled_chunk_gpu(const Tensor& latents_gpu) {
+    if (sol_noncausal_decoder_) {
+        return decode_sol_noncausal_gpu(latents_gpu, false);
+    }
     if (latents_gpu.backend() != Backend::CUDA || latents_gpu.dtype() != DataType::FP32 ||
         latents_gpu.ndim() != 4 || latents_gpu.size(3) != 24 || !latents_gpu.is_contiguous())
         throw std::invalid_argument("VAE GPU tiled decode expects contiguous CUDA FP32 [T,H,W,24]");
@@ -946,13 +1188,16 @@ Tensor H3VideoVAE::decode_streaming_window_rgb24(const Tensor& window_7, Tensor&
         if (!e || !*e) return -1.0f;
         try { return std::stof(e); } catch (...) { return -1.0f; }
     }();
-    // Default halo-free FidelityFX CAS restores 16x-VAE micro-detail (0.42 for FAST8, 0.28 for Full 36L).
-    const float sharpen = (env_sharpen >= 0.0f) ? env_sharpen : (fast_decoder_ ? 0.42f : 0.28f);
+    // Default halo-free FidelityFX CAS restores 16x-VAE micro-detail (0.42 for FAST8, 0.25 for Sol-24L, 0.28 for Full 36L).
+    const float sharpen = (env_sharpen >= 0.0f) ? env_sharpen : (fast_decoder_ ? 0.42f : (sol_noncausal_decoder_ ? 0.25f : 0.28f));
     auto rgb_gpu = cuda::h3_vae_stream_blend_rgb24(decoded_gpu, overlap, is_last, max_frames, sharpen);
     return rgb_gpu.to_cpu();
 }
 
 Tensor H3VideoVAE::decode_tiled_chunk(const Tensor& latents) {
+    if (sol_noncausal_decoder_) {
+        return decode_sol_noncausal_gpu(latents.to_cuda(), false).to_cpu();
+    }
     if (latents.backend() != Backend::CPU || latents.dtype() != DataType::FP32 || latents.ndim() != 4 || latents.size(3) != 24)
         throw std::invalid_argument("VAE tiled decode expects CPU [T,H,W,24]");
     struct Axis { std::vector<int> starts, lengths, overlaps; };

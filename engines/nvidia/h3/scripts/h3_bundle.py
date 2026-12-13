@@ -91,12 +91,13 @@ def resolve_dit(root: Path, variant: str = "nvfp4-base", explicit_dit: Path | No
     if explicit_dit is not None:
         return explicit_dit.resolve()
     if variant == "nvfp4-auto":
-        # SVDQuant-r32 NVFP4 uses Blackwell SM120+ hardware W4A4 Tensor Cores.
-        # On RTX 4090 (SM89) or older GPUs, automatically select ConvRot-256 NVFP4 (W4A8 INT8 TC) or INT8.
+        # Blackwell SM120+ prefers SVDQuant-r32 NVFP4 (hardware W4A4 FP4 TC).
+        # RTX 4090 (SM89) prefers ConvRot-256 NVFP4 (W4A8 INT8 TC, no rank-32 overhead),
+        # and falls back seamlessly to SVDQuant-r32 W4A8 INT8 TC if only the SVDQuant checkpoint is present.
         candidates = (
             ("nvfp4-svdquant", "nvfp4-base", "int8")
             if _detect_sm_major() >= 12
-            else ("nvfp4-base", "int8")
+            else ("nvfp4-base", "nvfp4-svdquant", "int8")
         )
         for cand_key in candidates:
             cand = root / "diffusion_models" / DIT_VARIANTS[cand_key]
@@ -144,7 +145,17 @@ def resolve_bundle(
     tokenizer = (model_root / "tokenizer" / "tokenizer.json").resolve()
     full_vae = (model_root / "vae" / "minimax_h3_video_vae_fp16.safetensors").resolve()
     fast8_vae = (model_root / "vae" / "fast-8L" / "decoder.safetensors").resolve()
-    video_vae = fast8_vae if (vae == "fast8" and fast8_vae.is_file()) else full_vae
+    sol24_bf16 = (model_root / "vae" / "fast_h3_vae_noncausal_24l_bf16.safetensors").resolve()
+    sol24_f32 = (model_root / "vae" / "sol_h3_vae.safetensors").resolve()
+    sol24_vae = sol24_bf16 if sol24_bf16.is_file() else sol24_f32
+    if vae == "sol24" and sol24_vae.is_file():
+        video_vae = sol24_vae
+    elif vae == "fast8" and fast8_vae.is_file():
+        video_vae = fast8_vae
+    elif vae == "auto":
+        video_vae = sol24_vae if sol24_vae.is_file() else (fast8_vae if fast8_vae.is_file() else full_vae)
+    else:
+        video_vae = full_vae
     audio_vae = (model_root / "vae" / "minimax_h3_audio_vae_fp32.safetensors").resolve()
     lora_path = resolve_lora(model_root, lora)
     latent_upscaler = model_root / "upscale_models" / "minimax_h3_latent_upscaler_3d_v1_fp16.safetensors"
@@ -198,7 +209,7 @@ def main() -> None:
     parser.add_argument("--models", type=Path, default=DEFAULT_H3_MODEL_ROOT)
     parser.add_argument("--variant", default="nvfp4-base")
     parser.add_argument("--lora", default=None)
-    parser.add_argument("--vae", choices=("fast8", "full"), default="fast8")
+    parser.add_argument("--vae", choices=("fast8", "sol24", "full", "auto"), default="fast8")
     parser.add_argument("--inspect", action="store_true")
     args = parser.parse_args()
 

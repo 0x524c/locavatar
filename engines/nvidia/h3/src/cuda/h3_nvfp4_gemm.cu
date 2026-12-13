@@ -43,16 +43,32 @@ struct Int8Scratch {
     int64_t w_i8_elems = 0;
     Tensor out_i32;
     int64_t out_i32_elems = 0;
+    Tensor out_bf16;
+    int64_t out_bf16_elems = 0;
     Tensor x_i8;
     int64_t x_i8_elems = 0;
     Tensor x_row_scale;
     int64_t x_row_scale_elems = 0;
+    Tensor x_bf16;
+    int64_t x_bf16_elems = 0;
+    Tensor lora_tmp;
+    int64_t lora_tmp_elems = 0;
     Tensor tmp_inv_rm;
     Tensor tmp_w_scale;
     int64_t tmp_n = 0;
     Tensor lt_ws;
 };
 thread_local Int8Scratch int8_ws;
+
+struct SvqCublasHandle {
+    cublasHandle_t value = nullptr;
+    SvqCublasHandle() {
+        if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLAS handle create failed in h3_nvfp4_gemm");
+    }
+    ~SvqCublasHandle() { if (value) cublasDestroy(value); }
+};
+thread_local SvqCublasHandle svq_blas;
 
 constexpr size_t kLtWsBytes = size_t(32) << 20;
 
@@ -1505,6 +1521,325 @@ __global__ void invert_bf16_kernel(const __nv_bfloat16* __restrict__ src,
     }
 }
 
+__device__ __forceinline__ float hadamard16_warp(float v) {
+    #pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        v = (threadIdx.x & mask) ? (other - v) : (v + other);
+    }
+    return v * 0.25f;
+}
+
+template <typename InT, bool UseH16>
+__global__ void smooth_quantize_s8_rowwise_kernel(
+    const InT* __restrict__ input,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    int8_t* __restrict__ x_i8,
+    float* __restrict__ x_row_scale,
+    __nv_bfloat16* __restrict__ x_bf16_out,
+    int M, int K) {
+    extern __shared__ uint8_t dyn_smem[];
+    __nv_bfloat16* row_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    __shared__ float warp_buf[8];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(x_i8 + int64_t(row) * K);
+    const int vec4_count = K >> 2;
+    if (row >= M) {
+        for (int i = tid; i < vec4_count; i += 256) dst_u32[i] = 0u;
+        return;
+    }
+    const int groups = K >> 8;
+    const InT* src = input + int64_t(row) * K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out ? (x_bf16_out + int64_t(row) * K) : nullptr;
+    float amax = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        float v;
+        if constexpr (std::is_same_v<InT, float>) v = src[col];
+        else v = __bfloat162float(src[col]);
+        if (dst_bf16) dst_bf16[col] = __float2bfloat16_rn(v);
+        float r = inv_smooth ? (v * __bfloat162float(inv_smooth[col])) : v;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        row_bf16[col] = __float2bfloat16_rn(r);
+        amax = fmaxf(amax, fabsf(r));
+    }
+    const float row_max = block_reduce_max_256(amax, warp_buf, tid);
+    const float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-8f);
+    if (tid == 0) x_row_scale[row] = scale;
+    const float inv_scale = 1.0f / scale;
+    for (int i = tid; i < vec4_count; i += 256) {
+        const int c = i << 2;
+        dst_u32[i] = pack_s8x4_clamped(
+            __bfloat162float(row_bf16[c]) * inv_scale,
+            __bfloat162float(row_bf16[c + 1]) * inv_scale,
+            __bfloat162float(row_bf16[c + 2]) * inv_scale,
+            __bfloat162float(row_bf16[c + 3]) * inv_scale);
+    }
+}
+
+template <bool UseH16>
+__global__ void rms_modulate_smooth_s8_rowwise_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ mods,
+    const int* __restrict__ indices,
+    int mod_offset,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    int8_t* __restrict__ x_i8,
+    float* __restrict__ x_row_scale,
+    __nv_bfloat16* __restrict__ x_bf16_out,
+    int M, int K) {
+    extern __shared__ uint8_t dyn_smem[];
+    __nv_bfloat16* row_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    __shared__ float warp_buf[8];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(x_i8 + int64_t(row) * K);
+    const int vec4_count = K >> 2;
+    if (row >= M) {
+        for (int i = tid; i < vec4_count; i += 256) dst_u32[i] = 0u;
+        return;
+    }
+    const int groups = K >> 8;
+    const float* src = input + int64_t(row) * K;
+    const int mod_row = indices[row];
+    const float* shift_ptr = mods + (int64_t(mod_row) * 6 + mod_offset) * K;
+    const float* scale_ptr = mods + (int64_t(mod_row) * 6 + mod_offset + 1) * K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out + int64_t(row) * K;
+    float sq = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const float x = src[(g << 8) + tid];
+        sq += x * x;
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq, warp_buf, tid) / float(K) + 1e-5f);
+    float amax = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float normed = src[col] * inv_rms * norm_weight[col];
+        const float moded = normed * (1.0f + scale_ptr[col]) + shift_ptr[col];
+        dst_bf16[col] = __float2bfloat16_rn(moded);
+        float r = inv_smooth ? (moded * __bfloat162float(inv_smooth[col])) : moded;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        row_bf16[col] = __float2bfloat16_rn(r);
+        amax = fmaxf(amax, fabsf(r));
+    }
+    const float row_max = block_reduce_max_256(amax, warp_buf, tid);
+    const float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-8f);
+    if (tid == 0) x_row_scale[row] = scale;
+    const float inv_scale = 1.0f / scale;
+    for (int i = tid; i < vec4_count; i += 256) {
+        const int c = i << 2;
+        dst_u32[i] = pack_s8x4_clamped(
+            __bfloat162float(row_bf16[c]) * inv_scale,
+            __bfloat162float(row_bf16[c + 1]) * inv_scale,
+            __bfloat162float(row_bf16[c + 2]) * inv_scale,
+            __bfloat162float(row_bf16[c + 3]) * inv_scale);
+    }
+}
+
+template <bool UseH16>
+__global__ void bf16_swiglu_smooth_s8_rowwise_kernel(
+    const __nv_bfloat16* __restrict__ fc1_bf16,
+    const float* __restrict__ fc1_bias,
+    const __nv_bfloat16* __restrict__ inv_smooth,
+    int M, int K,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_scale_out,
+    __nv_bfloat16* __restrict__ x_bf16_out) {
+    extern __shared__ uint8_t dyn_smem[];
+    __nv_bfloat16* row_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    __shared__ float warp_buf[8];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(x_i8_out + int64_t(row) * K);
+    const int vec4_count = K >> 2;
+    if (row >= M) {
+        for (int i = tid; i < vec4_count; i += 256) dst_u32[i] = 0u;
+        return;
+    }
+    const int groups = K >> 8;
+    const __nv_bfloat16* gate_ptr = fc1_bf16 + int64_t(row) * (2 * K);
+    const __nv_bfloat16* val_ptr = gate_ptr + K;
+    __nv_bfloat16* dst_bf16 = x_bf16_out + int64_t(row) * K;
+    float amax = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float gate = __bfloat162float(gate_ptr[col]) + (fc1_bias ? fc1_bias[col] : 0.0f);
+        const float val = __bfloat162float(val_ptr[col]) + (fc1_bias ? fc1_bias[K + col] : 0.0f);
+        const float act = (gate / (1.0f + __expf(-gate))) * val;
+        dst_bf16[col] = __float2bfloat16_rn(act);
+        float r = inv_smooth ? (act * __bfloat162float(inv_smooth[col])) : act;
+        if constexpr (UseH16) r = hadamard16_warp(r);
+        row_bf16[col] = __float2bfloat16_rn(r);
+        amax = fmaxf(amax, fabsf(r));
+    }
+    const float row_max = block_reduce_max_256(amax, warp_buf, tid);
+    const float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-8f);
+    if (tid == 0) x_scale_out[row] = scale;
+    const float inv_scale = 1.0f / scale;
+    for (int i = tid; i < vec4_count; i += 256) {
+        const int c = i << 2;
+        dst_u32[i] = pack_s8x4_clamped(
+            __bfloat162float(row_bf16[c]) * inv_scale,
+            __bfloat162float(row_bf16[c + 1]) * inv_scale,
+            __bfloat162float(row_bf16[c + 2]) * inv_scale,
+            __bfloat162float(row_bf16[c + 3]) * inv_scale);
+    }
+}
+
+__global__ void dequant_i32_to_bf16_kernel(
+    const int32_t* __restrict__ src,
+    const float* __restrict__ xs,
+    const float* __restrict__ ws,
+    __nv_bfloat16* __restrict__ dst,
+    int m, int n) {
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    const int c = col4 * 4;
+    if (row >= m || c >= n) return;
+    const float xr = xs[row];
+    const int64_t off = int64_t(row) * n + c;
+    if (c + 3 < n) {
+        const int4 iv = *reinterpret_cast<const int4*>(src + off);
+        const float4 wv = *reinterpret_cast<const float4*>(ws + c);
+        __nv_bfloat162 b01 = __floats2bfloat162_rn(float(iv.x) * xr * wv.x, float(iv.y) * xr * wv.y);
+        __nv_bfloat162 b23 = __floats2bfloat162_rn(float(iv.z) * xr * wv.z, float(iv.w) * xr * wv.w);
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t*>(&b01);
+        packed.y = *reinterpret_cast<const uint32_t*>(&b23);
+        *reinterpret_cast<uint2*>(dst + off) = packed;
+    } else {
+        for (int j = 0; c + j < n; ++j)
+            dst[off + j] = __float2bfloat16_rn(float(src[off + j]) * xr * ws[c + j]);
+    }
+}
+
+// Sol-H3-VAE (24-layer non-causal shifted-window ViT decoder) kernels
+__global__ void sol_gather_window_qkv_kernel(
+    const uint4* __restrict__ q_all,
+    const uint4* __restrict__ k_all,
+    const uint4* __restrict__ v_all,
+    uint4* __restrict__ q_win,
+    uint4* __restrict__ k_win,
+    uint4* __restrict__ v_win,
+    int n_tokens, int H, int W, int count,
+    int t0, int t_len, int y0, int y_len, int x0, int x_len,
+    int b0, int b1, int global_S, int n_win, int n_seq) {
+    // 64 BF16 elems/row = 8 uint4s -> 8 threads per row, 32 rows per block (256 threads).
+    const int head = blockIdx.y;
+    const int lane = threadIdx.x & 7;
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+    if (r >= n_seq) return;
+    int src_row;
+    if (r < n_win) {
+        const int lx = r % x_len;
+        const int tmp = r / x_len;
+        const int ly = tmp % y_len;
+        const int lt = tmp / y_len;
+        src_row = ((t0 + lt) * H + (y0 + ly)) * W + (x0 + lx);
+    } else {
+        const int g = r - n_win;
+        if (g < global_S) src_row = count + b0 * global_S + g;
+        else src_row = count + b1 * global_S + (g - global_S);
+    }
+    const int64_t s_idx = (int64_t(head) * n_tokens + src_row) * 8 + lane;
+    const int64_t d_idx = (int64_t(head) * n_seq + r) * 8 + lane;
+    q_win[d_idx] = q_all[s_idx];
+    k_win[d_idx] = k_all[s_idx];
+    v_win[d_idx] = v_all[s_idx];
+}
+
+__global__ void sol_scatter_window_out_kernel(
+    const uint4* __restrict__ win_out,
+    uint4* __restrict__ attended_all,
+    int H, int W,
+    int t0, int y0, int y_len, int x0, int x_len, int n_win) {
+    // 2048 BF16 elems/row = 256 uint4s -> 1 block (256 threads) per row!
+    const int r = blockIdx.x;
+    const int c = threadIdx.x;
+    if (r >= n_win) return;
+    const int lx = r % x_len;
+    const int tmp = r / x_len;
+    const int ly = tmp % y_len;
+    const int lt = tmp / y_len;
+    const int dst_row = ((t0 + lt) * H + (y0 + ly)) * W + (x0 + lx);
+    attended_all[int64_t(dst_row) * 256 + c] = win_out[int64_t(r) * 256 + c];
+}
+
+__global__ void sol_global_attn_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_all,
+    const __nv_bfloat16* __restrict__ k_all,
+    const __nv_bfloat16* __restrict__ v_all,
+    __nv_bfloat16* __restrict__ attended_all,
+    int n_tokens, int b_tok_start, int b_tok_count, int g_start, int global_S) {
+    // 8 warps (256 threads) split keys in parallel; each warp's 32 lanes hold 2 dims (lane, lane+32)
+    // using zero __syncthreads() inside the entire K-loop, then 1 single final 8-warp LSE merge.
+    constexpr int kWarps = 8;
+    __shared__ float sm_max[kWarps];
+    __shared__ float sm_l[kWarps];
+    __shared__ float sm_acc[kWarps][64];
+
+    const int q_idx = blockIdx.x;
+    const int head = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_k = b_tok_count + global_S;
+    const int64_t h_base = int64_t(head) * n_tokens * 64;
+    const __nv_bfloat16* q_row = q_all + h_base + int64_t(g_start + q_idx) * 64;
+    const float q0 = __bfloat162float(q_row[lane]) * 0.125f;
+    const float q1 = __bfloat162float(q_row[lane + 32]) * 0.125f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+
+    for (int ki = warp; ki < total_k; ki += kWarps) {
+        const int k_row = (ki < b_tok_count) ? (b_tok_start + ki) : (g_start + (ki - b_tok_count));
+        const int64_t k_off = h_base + int64_t(k_row) * 64;
+        float dot = q0 * __bfloat162float(k_all[k_off + lane])
+                  + q1 * __bfloat162float(k_all[k_off + lane + 32]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        const float new_max = fmaxf(m_max, dot);
+        const float alpha = __expf(m_max - new_max);
+        const float w = __expf(dot - new_max);
+        a0 = a0 * alpha + w * __bfloat162float(v_all[k_off + lane]);
+        a1 = a1 * alpha + w * __bfloat162float(v_all[k_off + lane + 32]);
+        l_sum = l_sum * alpha + w;
+        m_max = new_max;
+    }
+
+    if (lane == 0) {
+        sm_max[warp] = m_max;
+        sm_l[warp] = l_sum;
+    }
+    sm_acc[warp][lane] = a0;
+    sm_acc[warp][lane + 32] = a1;
+    __syncthreads();
+
+    if (warp == 0) {
+        float g_max = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) g_max = fmaxf(g_max, sm_max[w]);
+        float g_l = 0.0f, g_a0 = 0.0f, g_a1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm_l[w] > 0.0f) {
+                const float sc = __expf(sm_max[w] - g_max);
+                g_l += sm_l[w] * sc;
+                g_a0 += sm_acc[w][lane] * sc;
+                g_a1 += sm_acc[w][lane + 32] * sc;
+            }
+        }
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        const int64_t out_off = int64_t(g_start + q_idx) * 2048 + head * 64;
+        attended_all[out_off + lane] = __float2bfloat16_rn(g_a0 * inv_l);
+        attended_all[out_off + lane + 32] = __float2bfloat16_rn(g_a1 * inv_l);
+    }
+}
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 struct Sm120Scratch {
     Tensor out_bf16;
@@ -1515,33 +1850,12 @@ struct Sm120Scratch {
     int64_t x_scales_bytes = 0;
     Tensor x_bf16;
     int64_t x_bf16_elems = 0;
-    Tensor lora_tmp;
-    int64_t lora_tmp_elems = 0;
     Tensor scalars; // [0]=alpha, [1]=beta(0)
     Tensor alpha_pool; // cached unique device alpha floats to eliminate per-GEMM 1-thread launches
     std::unordered_map<uint32_t, int> alpha_slots;
     int alpha_count = 0;
 };
 thread_local Sm120Scratch sm120_ws;
-
-struct Sm120CublasHandle {
-    cublasHandle_t value = nullptr;
-    Sm120CublasHandle() {
-        if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("cuBLAS handle create failed in h3_nvfp4_gemm");
-    }
-    ~Sm120CublasHandle() { if (value) cublasDestroy(value); }
-};
-thread_local Sm120CublasHandle sm120_blas;
-
-__device__ __forceinline__ float hadamard16_warp(float v) {
-    #pragma unroll
-    for (int mask = 1; mask <= 8; mask <<= 1) {
-        const float other = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
-        v = (threadIdx.x & mask) ? (other - v) : (v + other);
-    }
-    return v * 0.25f;
-}
 
 template <typename InT, bool UseH16>
 __global__ void smooth_quantize_nvfp4_swizzled_kernel(
@@ -2135,39 +2449,34 @@ void h3_nvfp4_add_lora_r32_bf16_inplace(const void* x_bf16, int m,
                                         const Tensor& lora_down_bf16,
                                         const Tensor& lora_up_bf16,
                                         void* out_bf16_raw) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     if (!lora_down_bf16.data() || !lora_up_bf16.data() || m <= 0) return;
     const int r = static_cast<int>(lora_down_bf16.size(0));
     const int k = static_cast<int>(lora_down_bf16.size(1));
     const int n = static_cast<int>(lora_up_bf16.size(0));
     const int64_t tmp_elems = int64_t(m) * r;
-    if (sm120_ws.lora_tmp_elems < tmp_elems) {
-        sm120_ws.lora_tmp = Tensor({tmp_elems}, DataType::BF16, Backend::CUDA);
-        sm120_ws.lora_tmp_elems = tmp_elems;
+    if (int8_ws.lora_tmp_elems < tmp_elems) {
+        int8_ws.lora_tmp = Tensor({tmp_elems}, DataType::BF16, Backend::CUDA);
+        int8_ws.lora_tmp_elems = tmp_elems;
     }
     const float one = 1.0f, zero = 0.0f;
     // T [m, r] = X [m, k] @ L_down^T [k, r]  (col-major: T^T [r, m] = L_down [r, k] @ X^T [k, m])
-    if (cublasGemmEx(sm120_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+    if (cublasGemmEx(svq_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
                      r, m, k, &one,
                      lora_down_bf16.data(), CUDA_R_16BF, k,
                      x_bf16, CUDA_R_16BF, k,
-                     &zero, sm120_ws.lora_tmp.data(), CUDA_R_16BF, r,
+                     &zero, int8_ws.lora_tmp.data(), CUDA_R_16BF, r,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("cuBLAS SVDQuant lora_down GEMM failed");
     }
     // out [m, n] += T [m, r] @ L_up^T [r, n] (col-major: out^T [n, m] += L_up [n, r] @ T^T [r, m])
-    if (cublasGemmEx(sm120_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+    if (cublasGemmEx(svq_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
                      n, m, r, &one,
                      lora_up_bf16.data(), CUDA_R_16BF, r,
-                     sm120_ws.lora_tmp.data(), CUDA_R_16BF, r,
+                     int8_ws.lora_tmp.data(), CUDA_R_16BF, r,
                      &one, out_bf16_raw, CUDA_R_16BF, n,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("cuBLAS SVDQuant lora_up GEMM failed");
     }
-#else
-    (void)x_bf16; (void)m; (void)lora_down_bf16; (void)lora_up_bf16; (void)out_bf16_raw;
-    throw std::runtime_error("SM120 SVDQuant LoRA requires CUDA 12.8+");
-#endif
 }
 
 Tensor h3_svdquant_linear_nvfp4_sm120_tc(const Tensor& input,
@@ -2226,6 +2535,254 @@ Tensor h3_svdquant_linear_nvfp4_sm120_tc(const Tensor& input,
     (void)packed_weight; (void)swizzled_weight_scales; (void)global_scale; (void)bias; (void)use_h16;
     throw std::runtime_error("SM120 SVDQuant NVFP4 linear requires CUDA 12.8+");
 #endif
+}
+
+// ============================================================================
+// SM 8.0 / SM 8.9 (RTX 4090) SVDQuant-r32 W4A8 INT8 Tensor Core wrappers
+// ============================================================================
+
+void h3_smooth_quantize_s8_rowwise(const Tensor& input, const Tensor& inv_smooth_bf16,
+                                   Tensor& x_i8, Tensor& x_row_scale,
+                                   bool use_h16, Tensor* x_bf16_out) {
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const size_t smem = size_t(k) * sizeof(__nv_bfloat16);
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    __nv_bfloat16* x_bf16 = (x_bf16_out && x_bf16_out->data())
+        ? static_cast<__nv_bfloat16*>(x_bf16_out->data()) : nullptr;
+    if (input.dtype() == DataType::FP32) {
+        if (use_h16) {
+            if (smem > 48 * 1024)
+                cuda_check(cudaFuncSetAttribute(smooth_quantize_s8_rowwise_kernel<float, true>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+            smooth_quantize_s8_rowwise_kernel<float, true><<<m_pad, 256, smem>>>(
+                static_cast<const float*>(input.data()), inv_sm,
+                static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()), x_bf16, m, k);
+        } else {
+            if (smem > 48 * 1024)
+                cuda_check(cudaFuncSetAttribute(smooth_quantize_s8_rowwise_kernel<float, false>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+            smooth_quantize_s8_rowwise_kernel<float, false><<<m_pad, 256, smem>>>(
+                static_cast<const float*>(input.data()), inv_sm,
+                static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()), x_bf16, m, k);
+        }
+    } else if (input.dtype() == DataType::BF16) {
+        if (use_h16) {
+            if (smem > 48 * 1024)
+                cuda_check(cudaFuncSetAttribute(smooth_quantize_s8_rowwise_kernel<__nv_bfloat16, true>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+            smooth_quantize_s8_rowwise_kernel<__nv_bfloat16, true><<<m_pad, 256, smem>>>(
+                static_cast<const __nv_bfloat16*>(input.data()), inv_sm,
+                static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()), x_bf16, m, k);
+        } else {
+            if (smem > 48 * 1024)
+                cuda_check(cudaFuncSetAttribute(smooth_quantize_s8_rowwise_kernel<__nv_bfloat16, false>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+            smooth_quantize_s8_rowwise_kernel<__nv_bfloat16, false><<<m_pad, 256, smem>>>(
+                static_cast<const __nv_bfloat16*>(input.data()), inv_sm,
+                static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()), x_bf16, m, k);
+        }
+    } else {
+        throw std::invalid_argument("h3_smooth_quantize_s8_rowwise expects FP32 or BF16 input");
+    }
+    cuda_check(cudaGetLastError());
+}
+
+void h3_rms_modulate_smooth_s8_rowwise(const Tensor& input, const Tensor& norm_weight,
+                                       const Tensor& mods, const Tensor& indices, int mod_offset,
+                                       const Tensor& inv_smooth_bf16,
+                                       Tensor& x_i8, Tensor& x_row_scale,
+                                       bool use_h16, Tensor& x_bf16_out) {
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const size_t smem = size_t(k) * sizeof(__nv_bfloat16);
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    if (use_h16)
+        rms_modulate_smooth_s8_rowwise_kernel<true><<<m_pad, 256, smem>>>(
+            static_cast<const float*>(input.data()), static_cast<const float*>(norm_weight.data()),
+            static_cast<const float*>(mods.data()), static_cast<const int*>(indices.data()),
+            mod_offset, inv_sm,
+            static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()), m, k);
+    else
+        rms_modulate_smooth_s8_rowwise_kernel<false><<<m_pad, 256, smem>>>(
+            static_cast<const float*>(input.data()), static_cast<const float*>(norm_weight.data()),
+            static_cast<const float*>(mods.data()), static_cast<const int*>(indices.data()),
+            mod_offset, inv_sm,
+            static_cast<int8_t*>(x_i8.data()), static_cast<float*>(x_row_scale.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()), m, k);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_bf16_swiglu_smooth_s8_rowwise(const void* fc1_bf16, const Tensor& fc1_bias,
+                                      int m, int inner_k,
+                                      const Tensor& inv_smooth_bf16,
+                                      Tensor& x_i8_out, Tensor& x_row_scale_out,
+                                      bool use_h16, Tensor& x_bf16_out) {
+    const int m_pad = (m + 15) & ~15;
+    const size_t smem = size_t(inner_k) * sizeof(__nv_bfloat16);
+    const __nv_bfloat16* inv_sm = inv_smooth_bf16.data()
+        ? static_cast<const __nv_bfloat16*>(inv_smooth_bf16.data()) : nullptr;
+    if (use_h16)
+        bf16_swiglu_smooth_s8_rowwise_kernel<true><<<m_pad, 256, smem>>>(
+            static_cast<const __nv_bfloat16*>(fc1_bf16),
+            fc1_bias.data() ? static_cast<const float*>(fc1_bias.data()) : nullptr,
+            inv_sm, m, inner_k,
+            static_cast<int8_t*>(x_i8_out.data()), static_cast<float*>(x_row_scale_out.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()));
+    else
+        bf16_swiglu_smooth_s8_rowwise_kernel<false><<<m_pad, 256, smem>>>(
+            static_cast<const __nv_bfloat16*>(fc1_bf16),
+            fc1_bias.data() ? static_cast<const float*>(fc1_bias.data()) : nullptr,
+            inv_sm, m, inner_k,
+            static_cast<int8_t*>(x_i8_out.data()), static_cast<float*>(x_row_scale_out.data()),
+            static_cast<__nv_bfloat16*>(x_bf16_out.data()));
+    cuda_check(cudaGetLastError());
+}
+
+void* h3_dequant_i32_to_bf16_raw(const int32_t* src_i32, const Tensor& x_row_scale,
+                                 const Tensor& w_row_scale, int m, int n) {
+    const int m_pad = (m + 15) & ~15;
+    const int64_t out_elems = int64_t(m_pad) * n;
+    if (int8_ws.out_bf16_elems < out_elems) {
+        int8_ws.out_bf16 = Tensor({out_elems}, DataType::BF16, Backend::CUDA);
+        int8_ws.out_bf16_elems = out_elems;
+    }
+    dim3 grid(((n + 3) / 4 + 255) / 256, m);
+    dequant_i32_to_bf16_kernel<<<grid, 256>>>(
+        src_i32,
+        static_cast<const float*>(x_row_scale.data()),
+        static_cast<const float*>(w_row_scale.data()),
+        static_cast<__nv_bfloat16*>(int8_ws.out_bf16.data()), m, n);
+    cuda_check(cudaGetLastError());
+    return int8_ws.out_bf16.data();
+}
+
+Tensor h3_svdquant_linear_nvfp4_int8_tc(const Tensor& input,
+                                        const Tensor& inv_smooth_bf16,
+                                        const Tensor& lora_down_bf16,
+                                        const Tensor& lora_up_bf16,
+                                        const Tensor& packed_weight,
+                                        const Tensor& block_scales_fp8,
+                                        float global_scale,
+                                        const Tensor& bias,
+                                        bool use_h16,
+                                        const Tensor* cached_inv_row_max,
+                                        const Tensor* cached_w_row_scale) {
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int n = static_cast<int>(packed_weight.size(0));
+    const int m_pad = (m + 15) & ~15;
+    const int64_t x_elems = int64_t(m_pad) * k;
+    if (int8_ws.x_i8_elems < x_elems) {
+        int8_ws.x_i8 = Tensor({x_elems}, DataType::INT8, Backend::CUDA);
+        int8_ws.x_i8_elems = x_elems;
+    }
+    if (int8_ws.x_row_scale_elems < m) {
+        int8_ws.x_row_scale = Tensor({m}, DataType::FP32, Backend::CUDA);
+        int8_ws.x_row_scale_elems = m;
+    }
+    const int64_t x_bf16_need = int64_t(m) * k;
+    if (input.dtype() != DataType::BF16 && int8_ws.x_bf16_elems < x_bf16_need) {
+        int8_ws.x_bf16 = Tensor({x_bf16_need}, DataType::BF16, Backend::CUDA);
+        int8_ws.x_bf16_elems = x_bf16_need;
+    }
+    Tensor x_view = int8_ws.x_i8.slice_first_dim(0, x_elems).reshape({m_pad, k});
+    Tensor xs_view = int8_ws.x_row_scale.slice_first_dim(0, m);
+    Tensor x_bf16_v = (input.dtype() == DataType::BF16)
+        ? Tensor() : int8_ws.x_bf16.slice_first_dim(0, x_bf16_need);
+    h3_smooth_quantize_s8_rowwise(
+        input, inv_smooth_bf16, x_view, xs_view, use_h16,
+        input.dtype() == DataType::BF16 ? nullptr : &x_bf16_v);
+
+    const Tensor* inv_rm = cached_inv_row_max;
+    const Tensor* w_sc = cached_w_row_scale;
+    Tensor inv_v, ws_v;
+    if (!inv_rm || !w_sc) {
+        if (int8_ws.tmp_n < n) {
+            int8_ws.tmp_inv_rm = Tensor({n}, DataType::FP32, Backend::CUDA);
+            int8_ws.tmp_w_scale = Tensor({n}, DataType::FP32, Backend::CUDA);
+            int8_ws.tmp_n = n;
+        }
+        inv_v = int8_ws.tmp_inv_rm.slice_first_dim(0, n);
+        ws_v = int8_ws.tmp_w_scale.slice_first_dim(0, n);
+        h3_nvfp4_prepare_row_scales(block_scales_fp8, global_scale, inv_v, ws_v);
+        inv_rm = &inv_v;
+        w_sc = &ws_v;
+    }
+    const int32_t* out_i32 = h3_nvfp4_gemm_int8_raw(x_view, m, packed_weight, block_scales_fp8, *inv_rm);
+    void* out_bf16 = h3_dequant_i32_to_bf16_raw(out_i32, xs_view, *w_sc, m, n);
+    const void* x_for_lora = (input.dtype() == DataType::BF16) ? input.data() : x_bf16_v.data();
+    h3_nvfp4_add_lora_r32_bf16_inplace(x_for_lora, m, lora_down_bf16, lora_up_bf16, out_bf16);
+    Tensor out({m, n}, DataType::FP32, Backend::CUDA);
+    dim3 block(128, 1);
+    dim3 grid(((n + 3) / 4 + 127) / 128, m);
+    bf16_to_fp32_bias_kernel<<<grid, block>>>(
+        static_cast<const __nv_bfloat16*>(out_bf16),
+        bias.data() ? static_cast<const float*>(bias.data()) : nullptr,
+        static_cast<float*>(out.data()), m, n);
+    cuda_check(cudaGetLastError());
+    return out;
+}
+
+// ============================================================================
+// Sol-H3-VAE (24-layer non-causal shifted-window ViT decoder) GPU wrappers
+// ============================================================================
+
+void h3_sol_gather_window_qkv(const Tensor& q_all, const Tensor& k_all, const Tensor& v_all,
+                              Tensor& q_win, Tensor& k_win, Tensor& v_win,
+                              int H, int W, int count,
+                              int t0, int t_len, int y0, int y_len, int x0, int x_len,
+                              int b0, int b1, int global_S) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int n_tokens = static_cast<int>(q_all.size(1));
+    const int n_win = t_len * y_len * x_len;
+    const int n_glob = (b1 == b0) ? global_S : (2 * global_S);
+    const int n_seq = n_win + n_glob;
+    dim3 grid((n_seq + 31) / 32, 32);
+    sol_gather_window_qkv_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint4*>(q_all.data()),
+        static_cast<const uint4*>(k_all.data()),
+        static_cast<const uint4*>(v_all.data()),
+        static_cast<uint4*>(q_win.data()),
+        static_cast<uint4*>(k_win.data()),
+        static_cast<uint4*>(v_win.data()),
+        n_tokens, H, W, count,
+        t0, t_len, y0, y_len, x0, x_len,
+        b0, b1, global_S, n_win, n_seq);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_sol_scatter_window_out(const Tensor& win_out, Tensor& attended_all,
+                               int H, int W,
+                               int t0, int t_len, int y0, int y_len, int x0, int x_len) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int n_win = t_len * y_len * x_len;
+    sol_scatter_window_out_kernel<<<n_win, 256, 0, stream>>>(
+        static_cast<const uint4*>(win_out.data()),
+        static_cast<uint4*>(attended_all.data()),
+        H, W, t0, y0, y_len, x0, x_len, n_win);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_sol_global_attn_bf16(const Tensor& q_all, const Tensor& k_all, const Tensor& v_all,
+                             Tensor& attended_all,
+                             int b_tok_start, int b_tok_count,
+                             int g_start, int global_S) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int n_tokens = static_cast<int>(q_all.size(1));
+    dim3 grid(global_S, 32);
+    sol_global_attn_bf16_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q_all.data()),
+        static_cast<const __nv_bfloat16*>(k_all.data()),
+        static_cast<const __nv_bfloat16*>(v_all.data()),
+        static_cast<__nv_bfloat16*>(attended_all.data()),
+        n_tokens, b_tok_start, b_tok_count, g_start, global_S);
+    cuda_check(cudaGetLastError());
 }
 
 } // namespace h3::cuda

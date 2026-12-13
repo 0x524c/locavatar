@@ -318,6 +318,7 @@ def main() -> None:
     ap.add_argument("--daemon-bin", type=Path, default=None)
     # Default to native SenseNova-Realita 4-step Renoise + FAST8 VAE (auto-uses calibrated SM120 SVDQuant-r32 NVFP4 when available)
     ap.add_argument("--h3-variant", default="nvfp4-auto")
+    ap.add_argument("--h3-vae", choices=("fast8", "sol24", "full", "auto"), default="fast8")
     ap.add_argument("--h3-lora", default=None)
     ap.add_argument("--h3-steps", type=int, default=4)
     ap.add_argument("--h3-schedule", default="euler")
@@ -341,7 +342,7 @@ def main() -> None:
     scale = max(1, int(args.upscale))
     out_w, out_h = width * scale, height * scale
 
-    bundle = resolve_bundle(args.model_root, variant=args.h3_variant, lora=args.h3_lora, vae="fast8")
+    bundle = resolve_bundle(args.model_root, variant=args.h3_variant, lora=args.h3_lora, vae=args.h3_vae)
     math_mode = args.h3_math_mode
     if math_mode == "auto":
         math_mode = "nvfp4" if "nvfp4" in bundle.dit.name.lower() else "int8"
