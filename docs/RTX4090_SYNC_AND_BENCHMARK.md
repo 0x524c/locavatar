@@ -1,6 +1,6 @@
 # RTX 4090 (SM 89 / 24 GB) 同步部署、优化与全量评测复现指南
 
-本指南用于将 `locavatar` (`h3` 分支) 上在 RTX 5090 完成的全部引擎优化与 18 组官方用例 × 12 档尺寸全量评测套件同步到 **RTX 4090 (SM 89, 24 GB VRAM)** 机器并完整复现。
+本指南用于将 `locavatar` (`main` / `h3` 分支) 上在 RTX 5090 完成的全部引擎优化、18 组官方用例 × 12 档尺寸全量评测套件，以及 `locavatar-char-01.jpg` 480×2 三引擎双语对话展示一键脚本同步到 **RTX 4090 (SM 89, 24 GB VRAM)** 机器并完整复现。
 
 ---
 
@@ -26,8 +26,8 @@
 ```bash
 cd /path/to/locavatar
 git fetch origin
-git checkout h3
-git pull origin h3
+git checkout main
+git pull origin main
 ```
 
 ### 一键编译 Vidu S3 + H3 (`vidu_generate` / `h3_stream_daemon` / `h3_generate`)
@@ -176,6 +176,31 @@ $PY benchmarks/official/generate_report.py --benchmark-dir "$BENCH"
 生成的报告文件：
 - `$BENCH/report.html`：三引擎（Vidu S3 / Realita H3 FAST8 / 原版 H3 Pi2 DWD）18 × 12 = 648 条全量对比报告（标题自动显示 RTX 4090）。
 - `$BENCH/realita_36l_vs_fast8.html`：6 组旗舰用例 × 384/480/512 的 Full 36L vs FAST8 + Vidu S3 清晰度/速度 A/B 报告。
+
+---
+
+## 4.5 一键跑 `locavatar-char-01.jpg` 480×2 三引擎双语对话对比（4090 / 5090 通用）
+
+仓库已提供完全便携的一键脚本 [`benchmarks/official/run_char01_showcase.py`](../benchmarks/official/run_char01_showcase.py)（默认自带 [`assets/demo/locavatar-char-01.jpg`](../assets/demo/locavatar-char-01.jpg)），在 RTX 4090 上会自动：
+- 自动发现 `build-sm89/bin/vidu_generate` 与 `build-sm89-h3/bin/{h3_stream_daemon,h3_generate}`；
+- Vidu S3 自动走 `--cache-backbone-bf16 --sage-attention all`（适配 24 GB 显存）；
+- Realita H3 & 原版 H3 + Pi2 DWD 自动启用 24 GB 显存配额（`Sol-24L` 若存在则自动选用，也可用 `--h3-vae fast8` 跑更高帧率）+ OOM 自动降配重试；
+- 自动合成离线双语语音（MOSS-TTS-Nano）、6 条完整 LocAvatar Web 界面视频（1200×780）、2 条 1080p 三引擎同屏对比视频（标注实测 GPU 型号 / FPS / 显存 + GitHub 徽标）及同步播放对比页 `index.html`。
+
+```bash
+# 默认 480×2 (480×640 -> 960×1280) 全套中/英三引擎对比（输出到 ../official_benchmark/char01_showcase_rtx4090 或指定目录）
+.venv/bin/python benchmarks/official/run_char01_showcase.py \
+  --out-dir ../official_benchmark/char01_showcase
+
+# 可选参数：
+#   --h3-vae fast8           # 强制 H3 使用 FAST8 VAE（4090 上更省显存、帧率更高）
+#   --short-side 384         # 改跑 384×2 (384×512 -> 768×1024)
+#   --langs zh               # 仅跑中文（更快）
+#   --engines s3,realita_h3  # 仅跑指定引擎
+#   --compose-only           # 仅重新合成视频与 HTML（复用已有片段）
+```
+
+完成后可通过 Web Demo 的 `/benchmark/char01_showcase/index.html` 直接在线同步播放对比。
 
 ---
 
