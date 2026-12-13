@@ -47,7 +47,7 @@ def find_binary(name: str, bin_dir: Path | None = None) -> Path:
     env_build = os.environ.get("LOCAVATAR_BUILD_DIR")
     if env_build:
         candidates.append(Path(env_build) / "bin" / name)
-    for rel in ("build/bin", "build-sm89/bin", "build-sm120/bin", "build-sm75/bin"):
+    for rel in ("build/bin", "build-sm89/bin", "build-sm89-h3/bin", "build-sm120/bin", "build-sm120-h3/bin", "build-sm75/bin"):
         candidates.append(REPO_ROOT / rel / name)
     candidates.append(Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar/build-sm89-h3/bin") / name)
     for c in candidates:

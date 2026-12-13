@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,11 +56,49 @@ class H3BundlePaths:
         return paths
 
 
+_CACHED_SM_MAJOR: int | None = None
+
+
+def _detect_sm_major() -> int:
+    """Return local CUDA GPU compute capability major (e.g. 12 for RTX 5090, 8 for RTX 4090)."""
+    global _CACHED_SM_MAJOR
+    if _CACHED_SM_MAJOR is not None:
+        return _CACHED_SM_MAJOR
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            _CACHED_SM_MAJOR = int(out.splitlines()[0].strip().split(".")[0])
+            return _CACHED_SM_MAJOR
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            _CACHED_SM_MAJOR = int(torch.cuda.get_device_capability(0)[0])
+            return _CACHED_SM_MAJOR
+    except Exception:
+        pass
+    _CACHED_SM_MAJOR = 0
+    return _CACHED_SM_MAJOR
+
+
 def resolve_dit(root: Path, variant: str = "nvfp4-base", explicit_dit: Path | None = None) -> Path:
     if explicit_dit is not None:
         return explicit_dit.resolve()
     if variant == "nvfp4-auto":
-        for cand_key in ("nvfp4-svdquant", "nvfp4-base"):
+        # SVDQuant-r32 NVFP4 uses Blackwell SM120+ hardware W4A4 Tensor Cores.
+        # On RTX 4090 (SM89) or older GPUs, automatically select ConvRot-256 NVFP4 (W4A8 INT8 TC) or INT8.
+        candidates = (
+            ("nvfp4-svdquant", "nvfp4-base", "int8")
+            if _detect_sm_major() >= 12
+            else ("nvfp4-base", "int8")
+        )
+        for cand_key in candidates:
             cand = root / "diffusion_models" / DIT_VARIANTS[cand_key]
             if cand.is_file():
                 return cand.resolve()

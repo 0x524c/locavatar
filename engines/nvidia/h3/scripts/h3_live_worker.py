@@ -412,6 +412,23 @@ def main() -> None:
     auto_reuse_kv = (short_side >= 480)
     use_reuse_kv = (not args.no_reuse_last_step_kv) and (args.reuse_last_step_kv or auto_reuse_kv)
     sink_chunk_num = args.h3_sink_chunk_num if args.h3_sink_chunk_num is not None else (0 if short_side >= 480 else 1)
+
+    # Scale DiT GPU weight cache & VRAM reserve safely for 24 GiB (RTX 4090) vs 32 GiB (RTX 5090).
+    total_vram_mib = 32768
+    try:
+        vram_out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        ).strip()
+        if vram_out:
+            total_vram_mib = int(float(vram_out.splitlines()[0].strip()))
+    except Exception:
+        pass
+    if total_vram_mib <= 25600:
+        dit_cache_mib, dit_reserve_mib = 10240, 6144
+    else:
+        dit_cache_mib, dit_reserve_mib = 12288, 5632
+
     base_request: dict = {
         "prompt": base_prompt,
         "width": width,
@@ -430,8 +447,8 @@ def main() -> None:
         "video_vae_tile_size": auto_vae_tile,
         "reuse_last_step_kv": bool(use_reuse_kv),
         "sink_chunk_num": int(sink_chunk_num),
-        "dit_weight_cache_mib": 12288,
-        "dit_weight_cache_reserve_mib": 5632,
+        "dit_weight_cache_mib": dit_cache_mib,
+        "dit_weight_cache_reserve_mib": dit_reserve_mib,
         "mlp_chunk_rows": 1024,
         "force_vae": use_vae,
         "driving_audio": True,

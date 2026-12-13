@@ -8,12 +8,25 @@ weights and DWD pixel-head weights embedded.
 import argparse
 import json
 import struct
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors import safe_open
+
+try:
+    from safetensors import safe_open as _st_safe_open
+except ImportError:
+    _st_safe_open = None
+
+
+def safe_open(path: str, framework: str = "pt", device: str = "cpu"):
+    if _st_safe_open is not None:
+        return _st_safe_open(path, framework=framework, device=device)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from quantize_realita_svdquant_nvfp4 import MmapSafetensors
+    return MmapSafetensors(Path(path))
 
 
 def build_h256(device: torch.device) -> torch.Tensor:

@@ -1,0 +1,189 @@
+# RTX 4090 (SM 89 / 24 GB) 同步部署、优化与全量评测复现指南
+
+本指南用于将 `locavatar` (`h3` 分支) 上在 RTX 5090 完成的全部引擎优化与 18 组官方用例 × 12 档尺寸全量评测套件同步到 **RTX 4090 (SM 89, 24 GB VRAM)** 机器并完整复现。
+
+---
+
+## 1. RTX 5090 (SM 120) vs RTX 4090 (SM 89) 优化对照
+
+所有工程优化均已做好架构与显存自动适配（`h3_bundle.py` / `h3_live_worker.py` / `benchmarks/official/_bench_common.py`）：
+
+| 优化项 | RTX 5090 (SM 120 / 32 GB) | RTX 4090 (SM 89 / 24 GB) |
+| :--- | :--- | :--- |
+| **Realita H3 DiT 权重** | `nvfp4-auto` 自动选 `SVDQuant-r32 NVFP4`（硬件 W4A4 FP4 TC） | `nvfp4-auto` 自动跳过 `svdquant`，选 `nvfp4-base`（`ConvRot-256 NVFP4`，GPU 128-bit 解包 → **INT8 Tensor Core W4A8**，零精度损失） |
+| **Qwen3-VL-32B 文本编码器** | `qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors` (15.3 GB) | **完全通用！** 走 `h3_convrot_linear_nvfp4_int8_tc`（SM80+ INT8 TC），相比 INT8 省 ~10 GB 内存/磁盘且提速 ~44% |
+| **Video VAE（FAST8 & Full 36L）** | FP8 E4M3 cuBLASLt + SageAttention INT8 + 异步双流 + `tile_size=16` (`tile_overlap=2`) + GPU FidelityFX CAS（FAST8 `0.42` / 36L `0.28`） | **100% 全量生效！**（Ada SM 89 原生支持 FP8 E4M3 Tensor Core 与 INT8 SageAttention） |
+| **实时防闪烁 & Prompt 硬化** | `vae_stream_blend_rgb24_kernel` 尾帧 `f+6` 修复 + `pingpong_loop` + RefA2V 抗字幕/防遮挡 Prompt + `seed=43` | **100% 全量生效！** |
+| **原版 H3 + Pi-H3 1.5 2-step DWD** | `minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors`（0-VAE Sol DWD） | **100% 全量生效！**（走 SM89 INT8 Tensor Core W4A8 + 24 GB 自动显存配额） |
+| **Vidu S3 权重缓存策略** | `--cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all` | `run_s3_batch.py` 自动切换为 `--cache-backbone-bf16 --cache-refiner-bf16 --sage-attention all`（免去 17 GB T5 BF16 缓存，两阶段卸载安全跑满 24 GB） |
+| **24 GB 显存配额 & OOM 回退** | 32 GB 预算（`dit_cache=12288 / reserve=5632`） | 自动检测 NVML 总显存，24 GB 自动切至 `10240 / 6144`（544: `8192/7168`，640: `4096/8192`，768: `1024/10240`）并内置 OOM 自动降配重试 |
+
+---
+
+## 2. 拉取代码 & 编译 SM 89 (RTX 4090) 原生引擎
+
+```bash
+cd /path/to/locavatar
+git fetch origin
+git checkout h3
+git pull origin h3
+```
+
+### 一键编译 Vidu S3 + H3 (`vidu_generate` / `h3_stream_daemon` / `h3_generate`)
+
+CUDA 12.1 ~ 12.8 均可编译 SM 89（`engines/nvidia/h3/src/cuda/h3_nvfp4_gemm.cu` 已处理 `CUDART_VERSION < 12080` 兼容）：
+
+```bash
+# 按本机实际路径调整 CUDA / cuDNN / LibTorch（如使用 .venv 内置 nvidia wheel）
+VENV_SITE=$(.venv/bin/python -c 'import site; print(site.getsitepackages()[0])')
+CUDNN_LIB="$VENV_SITE/nvidia/cudnn/lib/libcudnn.so.9"
+LIBTORCH_ROOT="$VENV_SITE/torch"
+CUDA_ROOT="${CUDA_ROOT:-/usr/local/cuda}"
+
+# 1) 编译 H3（h3_stream_daemon + h3_generate）
+cmake -S . -B build-sm89-h3 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DCMAKE_CUDA_COMPILER="$CUDA_ROOT/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$CUDA_ROOT" \
+  -DLOCAVATAR_BUILD_VIDU_S3=OFF \
+  -DLOCAVATAR_BUILD_H3=ON \
+  -DLOCAVATAR_BUILD_TESTS=OFF \
+  -DLOCAVATAR_CUDNN_INCLUDE=/usr/include \
+  -DLOCAVATAR_CUDNN_LIBRARY="$CUDNN_LIB"
+cmake --build build-sm89-h3 --target h3_stream_daemon h3_generate -j "$(nproc)"
+
+# 2) 编译 Vidu S3（vidu_generate + vidu_validate）
+cmake -S . -B build-sm89 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DCMAKE_CUDA_COMPILER="$CUDA_ROOT/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$CUDA_ROOT" \
+  -DLOCAVATAR_BUILD_VIDU_S3=ON \
+  -DLOCAVATAR_BUILD_H3=OFF \
+  -DLOCAVATAR_BUILD_TESTS=OFF \
+  -DLOCAVATAR_LIBTORCH_ROOT="$LIBTORCH_ROOT" \
+  -DLOCAVATAR_CUDNN_INCLUDE=/usr/include \
+  -DLOCAVATAR_CUDNN_LIBRARY="$CUDNN_LIB"
+cmake --build build-sm89 --target vidu_generate vidu_validate -j "$(nproc)"
+```
+
+> 所有评测脚本会通过 `benchmarks/official/_bench_common.py` 自动按本机 SM 架构优先发现 `build-sm89-h3/bin` 与 `build-sm89/bin`，无需手动修改路径。
+
+---
+
+## 3. 模型权重清单与离线量化/折叠命令
+
+默认目录布局（均可通过环境变量 `LOCAVATAR_S3_MODELS` / `LOCAVATAR_H3_MODELS` / `LOCAVATAR_ORIG_H3_DIT` 或 CLI 参数覆盖）：
+
+```text
+../models/
+├── avatar-mini-int4/                                     # Vidu S3 (locraftapp/vidu-s3-avatar-mini-int4)
+├── SenseNova-Realita-V1.0-Comfyui/                       # Realita H3 (locraftapp/SenseNova-Realita-V1.0-Comfyui)
+│   ├── diffusion_models/
+│   │   ├── minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors
+│   │   └── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # [RTX 4090 必选]
+│   ├── text_encoders/
+│   │   ├── qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+│   │   └── qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors                   # [推荐，4090 原生支持]
+│   ├── tokenizer/tokenizer.json
+│   ├── vae/
+│   │   ├── fast-8L/decoder.safetensors
+│   │   ├── minimax_h3_video_vae_fp16.safetensors
+│   │   └── minimax_h3_audio_vae_fp32.safetensors
+│   └── upscale_models/nanovsr_644k_x4.safetensors
+└── MiniMax-H3/
+    └── diffusion_models/
+        └── minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors         # [原版 H3 + Pi 2-step DWD]
+```
+
+如果 RTX 4090 机器上只有原始 INT8 权重，用仓库自带脚本 2 分钟内即可本地离线生成 NVFP4 权重（不依赖外部 `safetensors` 包）：
+
+```bash
+PY=.venv/bin/python
+H3_ROOT=../models/SenseNova-Realita-V1.0-Comfyui
+
+# 1) 生成 Realita H3 NVFP4 ConvRot-256 DiT（~10.5 GB，RTX 4090 推荐主权重）
+$PY engines/nvidia/h3/scripts/quantize_realita_nvfp4.py \
+  --dit "$H3_ROOT/diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors" \
+  --output "$H3_ROOT/diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors"
+
+# 2) 生成 Qwen3-VL-32B 4-bit NVFP4 ConvRot-256 文本编码器（25.3 GB -> 15.3 GB，4090 原生支持）
+$PY engines/nvidia/h3/scripts/quantize_qwen_nvfp4.py \
+  --input "$H3_ROOT/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+  --output "$H3_ROOT/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors"
+
+# 3)（可选：对比原版 H3 + Pi 2-step DWD）离线折叠 Comfy-Org REF2VA INT8 + Pi-H3 1.5 2-step DWD Adapter -> NVFP4
+$PY engines/nvidia/h3/scripts/quantize_realita_nvfp4.py \
+  --dit ../models/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --merge-adapter ../models/MiniMax-H3/loras/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  --output ../models/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors
+```
+
+> 注意：`quantize_realita_svdquant_nvfp4.py` 产出的 `*_svdquant_nvfp4.safetensors` 仅用于 RTX 5090 (SM 120) 硬件 W4A4 FP4 Tensor Core，RTX 4090 无需生成它；即使同目录中存在，`--h3-variant nvfp4-auto` 也会在 SM 89 上自动跳过并选择 `nvfp4-base`。
+
+---
+
+## 4. 一键复现全量评测（18 组官方用例 × 12 档尺寸 + 36L vs FAST8 A/B）
+
+所有评测脚本已整理在 [`benchmarks/official/`](../benchmarks/official/) 目录中，输出默认落在 `../official_benchmark`（可用 `--benchmark-dir` 或 `LOCAVATAR_BENCHMARK_DIR` 指定）。
+
+```bash
+PY=.venv/bin/python
+BENCH=../official_benchmark
+
+# Step 1: 下载并准备全部 18 组官方统一输入（ref.png + 5s driving_5s.wav + 有效 official_5s.mp4 + s3_jobs.json + size_table.json）
+# （已自动排除 09_refa2va / 01_refa2va 上游错配 MP4，并内嵌硬化 Prompt 与 vidu_s3_zh_group seed=43）
+$PY benchmarks/official/prepare_official_inputs.py --benchmark-dir "$BENCH"
+
+# [建议] 先用 2 个代表性用例 + 384/480 做快速冒烟验证（约 2 分钟）：
+$PY benchmarks/official/run_h3_batch.py          --benchmark-dir "$BENCH" --cases 30_refa2v,vidu_s3_zh_group --sizes 384,480
+$PY benchmarks/official/run_s3_batch.py          --benchmark-dir "$BENCH" --cases 30_refa2v,vidu_s3_zh_group --sizes 384,480 --resume
+$PY benchmarks/official/run_orig_h3_dwd_batch.py --benchmark-dir "$BENCH" --cases 30_refa2v,vidu_s3_zh_group --sizes 384,480
+$PY benchmarks/official/generate_report.py       --benchmark-dir "$BENCH"
+
+# Step 2: 全量跑完 3 引擎 × 18 用例 × 12 档尺寸 = 648 条 5s 视频（全部支持断点续跑）
+$PY benchmarks/official/run_s3_batch.py          --benchmark-dir "$BENCH" --resume
+$PY benchmarks/official/run_h3_batch.py          --benchmark-dir "$BENCH"
+$PY benchmarks/official/run_orig_h3_dwd_batch.py --benchmark-dir "$BENCH"
+
+# Step 3: 跑 Realita H3 Full 36L VAE (FP8+Sage) vs FAST8 VAE 6 用例 × 384/480/512 单变量 A/B 对比
+$PY benchmarks/official/run_realita_36l_vs_fast8.py --benchmark-dir "$BENCH"
+
+# Step 4: 生成统一交互式 HTML 评测报告（含同步播放、分引擎筛选、各阶段耗时与峰值显存明细）
+$PY benchmarks/official/generate_report.py --benchmark-dir "$BENCH"
+```
+
+生成的报告文件：
+- `$BENCH/report.html`：三引擎（Vidu S3 / Realita H3 FAST8 / 原版 H3 Pi2 DWD）18 × 12 = 648 条全量对比报告（标题自动显示 RTX 4090）。
+- `$BENCH/realita_36l_vs_fast8.html`：6 组旗舰用例 × 384/480/512 的 Full 36L vs FAST8 + Vidu S3 清晰度/速度 A/B 报告。
+
+---
+
+## 5. 启动 8894 Web Demo（含实时 WebRTC + 评测报告静态浏览）
+
+```bash
+export LOCAVATAR_BENCHMARK_DIR="$(realpath ../official_benchmark)"
+export H3_INT8_WEIGHT_CACHE=0
+export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import glob, site; print(":".join(sorted(glob.glob(site.getsitepackages()[0] + "/nvidia/*/lib"))))'):/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/x86_64-linux-gnu"
+
+.venv/bin/python apps/web/server/vidu_live.py \
+  --engine build-sm89-h3/bin/h3_stream_daemon \
+  --s3-engine build-sm89/bin/vidu_generate \
+  --h3-engine build-sm89-h3/bin/h3_stream_daemon \
+  --engine-type h3 \
+  --models ../models/avatar-mini-int4 \
+  --h3-models ../models/SenseNova-Realita-V1.0-Comfyui \
+  --h3-variant nvfp4-auto \
+  --image assets/demo/avatar_example_image.png \
+  --work runs/web-live \
+  --weight-cache runs/weight-cache \
+  --size 384 \
+  --host 0.0.0.0 \
+  --port 8894
+```
+
+访问地址：
+- 实时数字人 Demo：`http://<host>:8894/`
+- 全量评测报告：`http://<host>:8894/benchmark/report.html`
+- 36L vs FAST8 对比：`http://<host>:8894/benchmark/realita_36l_vs_fast8.html`

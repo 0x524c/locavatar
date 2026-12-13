@@ -631,6 +631,11 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
             scalar_metadata_.emplace(s2_key, scale2);
         }
         if (is_svdquant_nvfp4_) {
+            if (!cuda::nvfp4_sm120_hw_supported()) {
+                throw std::runtime_error(
+                    "SVDQuant NVFP4 checkpoints require Blackwell SM 12.0+ (RTX 5090, CUDA 12.8+). "
+                    "Use nvfp4-base (ConvRot-256 NVFP4 via INT8 Tensor Cores) or int8 on RTX 4090 (SM 89).");
+            }
             auto sw_it = nvfp4_swizzled_scales_.find(prefix);
             const Tensor* sw_ptr = nullptr;
             if (sw_it != nvfp4_swizzled_scales_.end()) {

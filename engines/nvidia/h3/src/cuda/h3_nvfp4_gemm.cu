@@ -1496,6 +1496,15 @@ __global__ void set_device_scalar_kernel(float* dst, float val) {
     *dst = val;
 }
 
+__global__ void invert_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                   __nv_bfloat16* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = __bfloat162float(src[i]);
+        dst[i] = __float2bfloat16((fabsf(v) > 1e-8f) ? (1.0f / v) : 1.0f);
+    }
+}
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 struct Sm120Scratch {
     Tensor out_bf16;
@@ -1532,15 +1541,6 @@ __device__ __forceinline__ float hadamard16_warp(float v) {
         v = (threadIdx.x & mask) ? (other - v) : (v + other);
     }
     return v * 0.25f;
-}
-
-__global__ void invert_bf16_kernel(const __nv_bfloat16* __restrict__ src,
-                                   __nv_bfloat16* __restrict__ dst, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float v = __bfloat162float(src[i]);
-        dst[i] = __float2bfloat16((fabsf(v) > 1e-8f) ? (1.0f / v) : 1.0f);
-    }
 }
 
 template <typename InT, bool UseH16>
